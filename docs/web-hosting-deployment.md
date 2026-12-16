@@ -293,6 +293,7 @@ push removes it, so push twice to clear it completely. Videos mirrored with
 | Push: `sudo: a password is required` | The deploy script was run without `--admin <you>`. Re-run it with `--admin` |
 | Push: "newer than this server's" | Update the server first (see above) |
 | Push: "not a HelmLog database" / "integrity check" | Push again. If it repeats, check the Pi's DB with `scripts/validate_snapshot.py` |
+| Push: "database or disk is full" | The Pi needs free space of about twice the database's size in `/var/tmp`: check `df -h /var/tmp`. To stage elsewhere, run the push with `TMPDIR=/some/dir` |
 | `tailscale up` fails with `/dev/net/tun` errors | Step 1.3: the two `lxc.*` lines are missing from the container config. Add them and restart the container |
 | URL doesn't load from a phone | The phone isn't on Tailscale. Install Tailscale on it, or use `--funnel` |
 | A page loads but a panel is empty | That panel uses a live or host feature that isn't on the website (see *What you get*) |

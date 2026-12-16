@@ -52,9 +52,12 @@ fi
 [[ -f $DB ]] || die "Database not found: $DB"
 [[ -z $VIDEOS || -d $VIDEOS ]] || die "Videos directory not found: $VIDEOS"
 
-SNAP=$(mktemp --suffix=.db)
-REMOTE_SNAP="/tmp/helmlog-$BOAT-$(date -u +%Y%m%dT%H%M%SZ).db"
-trap 'rm -f "$SNAP"' EXIT
+# Stage on disk, not /tmp: on Debian/Raspberry Pi OS /tmp can be a small
+# RAM-backed tmpfs, and the snapshot plus its VACUUM need about twice the
+# database's size. Same reason on the server. TMPDIR overrides the local side.
+SNAP=$(mktemp --tmpdir="${TMPDIR:-/var/tmp}" --suffix=.db helmlog-push.XXXXXXXXXX)
+REMOTE_SNAP="/var/tmp/helmlog-$BOAT-$(date -u +%Y%m%dT%H%M%SZ).db"
+trap 'rm -f "$SNAP" "$SNAP-journal"' EXIT
 
 step "1/3 Snapshot $DB"
 # Consistent online backup (safe while the logger writes), then strip what the
