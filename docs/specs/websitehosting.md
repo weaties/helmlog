@@ -296,3 +296,14 @@ write-back (5), the separate video service (16; video is mirrored with rsync
 into `boats/<slug>/videos/` for now), GoPro Pi-side ingest (15), Cloudflare
 wildcard subdomains (3a/18; supported by `HELMLOG_HOSTING_BASE_DOMAIN` but not
 deployed), and per-boat `PUBLIC_URL` for reset emails.
+
+**TODO: an HTTP upload endpoint**, so a boat can push its snapshot without an
+SSH login on the server — `push-to-web.sh` currently SCPs the snapshot and
+runs `helmlog-hosting boat import` over SSH as the single admin user
+(decisions 8–12 section above), which means only that one account can import
+data, for any boat. An authenticated HTTP endpoint would need its own
+per-boat auth (the existing federation Ed25519 identity is the natural fit,
+rather than inventing a new credential) so boat A's key can't import as boat
+B. Still a whole-DB-replace stand-in either way, not the real incremental
+sync — this is Critical tier (new ingress + auth surface) and needs its own
+spec before implementation.
