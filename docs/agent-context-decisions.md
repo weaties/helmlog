@@ -40,7 +40,14 @@ older models.
 **Expected effect:** existing eval cases still pass, and debriefs post without a
 direct write to the live DB.
 
-**Verified by:** not yet verified.
+**Verified by:** partly. The `2026-12-18-claude-opus-5-5.md` files under each
+skill's `evals/results/` cover `architecture`, `diagnose`, `pr-checklist` and
+`tdd`. `pr-checklist` is the only one with an earlier run to compare, and has no
+newly failing case. The other three are first runs. Two of their failures
+(`no-data-full-diagnosis`, `storage-feature-test-first`) were repeated on the
+pre-edit text and occur there too. Two more come from cases that no longer match
+the code. `debrief` has no eval cases, and its new API posting step has not been
+exercised.
 
 ## Decision: anti-rationalization tables in `tdd`, `pr-checklist`, `data-license` (#778)
 
