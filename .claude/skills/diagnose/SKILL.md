@@ -87,7 +87,8 @@ If there are no failures, omit the root-cause line and emit
 
 ## Out of scope
 
-- Does not modify code, configs, or services.
+- Does not modify code or configs. The only service change it makes is
+  restarting `helmlog` in phase 2, after inspecting why it is inactive.
 - Does not run lint/tests/type checks.
 - Does not deploy. Use `/deploy-pi` for that.
 - AI HAT is not yet deployed; `[OK] AI HAT — not installed (expected)` is

@@ -205,9 +205,10 @@ Modules not listed default to Standard.
   `main → stage → live`. `scripts/deploy.sh` / `sudo systemctl restart helmlog`
   are the underlying fallback for when the web UI is unreachable (see
   `/deploy-pi`).
-- After `uv add <pkg>` or any dependency change, restart the service:
-  `sudo systemctl restart helmlog`. The service runs with `--no-sync` and
-  trusts the venv.
+- Dependency changes that arrive through the Deploy admin are synced and the
+  service restarted for you. Only if you change dependencies on the Pi by hand
+  (the fallback path), restart it yourself: `sudo systemctl restart helmlog`.
+  The service runs with `--no-sync` and trusts the venv.
 - A hotfix on the Pi still goes through a feature branch + PR + merge.
   Never commit to `main` from the device.
 - The Pi troubleshooting runbook (`/diagnose` in Claude Code) is the systematic

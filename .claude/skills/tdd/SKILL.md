@@ -59,7 +59,6 @@ and their rebuttals:
 | "I'll write the test after I see it work." | Test-after rationalizes whatever the code already does, bugs included. Red-Green-Refactor is mandated in AGENTS.md for a reason. |
 | "It's just a renderer/route tweak — I'll eyeball it." | Web routes are the easiest place to ship a silent 500. Use the `AsyncClient`/`ASGITransport` pattern above. |
 | "Tests pass, so it's correct." | Passing tests are evidence, not proof. Confirm the test exercises the new behavior and would actually fail without your change. |
-| "ruff/mypy is noisy here, I'll skip the lint gate." | `main` is clean — zero ruff and mypy errors, no allowlist. Any error you see came from your change; fix it before the PR. |
 
 ## Lint and types: no allowlist
 

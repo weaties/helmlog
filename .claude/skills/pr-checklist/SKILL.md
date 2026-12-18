@@ -111,7 +111,7 @@ excuses and their rebuttals:
 | "This Pi hotfix is urgent, just commit to main." | Never. Branch + PR + merge — even for hotfixes (AGENTS.md). Urgency is not an exception. |
 | "Module isn't in the tier table, so it's low-risk." | Unclassified `.py` defaults to **Standard**, not Low — and you must flag it for classification. |
 | "It's only a wording tweak to a skill — skip the evals." | The wording is the skill. If it has `evals/cases.yaml`, run `/skill-eval <X> --bare` and commit the result. |
-| "Docs are out of scope for this PR." | If you added a module / env var / CLI command / migration / dep, the documentation-update map below is part of the PR. |
+| "Docs are out of scope for this PR." | If you added a module / env var / CLI command / migration / dep, the documentation-update map above is part of the PR. |
 
 ## Final steps
 

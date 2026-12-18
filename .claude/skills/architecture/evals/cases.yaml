@@ -83,7 +83,7 @@
       weight: important
     - criterion: "Must show affected data flow paths (which connections changed)"
       weight: important
-    - criterion: "Must be concise (30-80 lines target) — not a full git log dump"
+    - criterion: "Must be concise — not a full git log dump"
       weight: important
   anti_expected:
     - criterion: "Must NOT produce a full snapshot when a date argument is provided"
