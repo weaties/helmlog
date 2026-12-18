@@ -32,7 +32,11 @@ they open the session detail page.
    WHERE session_type='race' AND end_utc IS NOT NULL AND start_utc != end_utc
    ORDER BY start_utc DESC LIMIT 1;
    ```
-   Confirm with the user before proceeding (`Debriefing race {id}: {name} on {date}. Continue?`).
+   State which race you resolved (`Debriefing race {id}: {name} on {date}`).
+   A race ID the user gave counts as confirmation. Otherwise get the user's
+   confirmation of the race before any write to the live system: the `ocs`
+   tag in step 2, the transcription request in step 3, or the moment in
+   step 5. Read-only analysis doesn't need to wait for it.
 
 2. **Run the analyses for this race only.** Use `scripts/analysis/`
    helpers but constrain to the single race window
@@ -123,12 +127,12 @@ they open the session detail page.
      `transcript_segments`, group by position (helm/main/pit/bow/tac).
 
    **Add a TRANSCRIPT section to the debrief synthesized in step 4**
-   (not as a transcription dump — as a curated 3–6 bullet list of
-   notable callouts with timestamps, drawn from the actual transcript
+   (not as a transcription dump — as a curated list of the
+   highest-signal callouts with timestamps, drawn from the actual transcript
    text). Always cite a specific quote and timestamp.
 
-4. **Synthesize the debrief.** A short markdown summary, ~250–400
-   words, with this structure:
+4. **Synthesize the debrief.** A short markdown summary the crew can
+   read in a minute or two on the session page, with this structure:
 
    ```markdown
    ## Result
@@ -151,7 +155,7 @@ they open the session detail page.
    - Tacked on header: {g}, on lift: {b}, neutral: {n}
 
    ## From the transcript
-   {3-6 bullets of notable callouts with timestamps and speakers,
+   {The highest-signal callouts with timestamps and speakers,
    drawn from the actual transcript text. Always quote — don't
    paraphrase. Example:
      - 02:14:55 (helm): "we're getting rolled by Moose"
@@ -161,7 +165,7 @@ they open the session detail page.
    If no audio captured for this race: "No race audio recorded."}
 
    ## What we did well / what to look at
-   {1-2 bullets each, drawn from BOTH the data AND the transcript —
+   {The points that matter most, drawn from BOTH the data AND the transcript —
    be specific, cite numbers, tie to the season patterns where
    relevant (e.g., "we sailed 135° TWA in 7 kt — the season optimum
    is 145°, the same gap we've seen all spring") and to the crew's
@@ -170,38 +174,36 @@ they open the session detail page.
    moment")}
    ```
 
-5. **Attach to the session.** Insert the debrief as a moment on the
-   session via direct SQL on the live DB (the API requires a session
-   cookie that's awkward to wire up from the Mac).
+5. **Attach to the session.** Create the moment through the helmlog API,
+   with the same session cookie as step 3. First run the duplicate check
+   under DO NOT. Write the JSON to a temp file so quotes and newlines in
+   the markdown survive:
 
-   ```sql
-   -- Run as: ssh weaties@corvopi-live "sqlite3 /home/weaties/helmlog/data/logger.db <<EOF ... EOF"
-   BEGIN;
-
-   -- Create the moment, anchored at the gun (or start_utc + 5min if no gun)
-   INSERT INTO moments (
-     session_id, subject, anchor_kind, anchor_t_start,
-     resolved, source, created_by, created_at, updated_at
-   )
-   VALUES (
-     {race_id},
-     'Post-race debrief — {short summary, e.g. "5th, OCS recovery, 65% UP"}',
-     'timestamp',
-     '{gun_iso}',
-     0, 'auto', 1,  -- created_by user 1 = Dan; adjust if needed
-     '{now_iso}', '{now_iso}'
-   );
-
-   -- Capture the new ID and write the body as a comment
-   INSERT INTO comments (moment_id, author, body, created_at)
-   VALUES (last_insert_rowid(), 1, '{markdown body}', '{now_iso}');
-
-   COMMIT;
+   ```json
+   {
+     "anchor_kind": "timestamp",
+     "t_start": "{gun_iso}",
+     "subject": "Post-race debrief — {short summary, e.g. \"5th, OCS recovery, 65% UP\"}",
+     "first_comment": "{markdown body}"
+   }
    ```
 
-   The full markdown debrief goes in the **comment body** (rich text
-   supported); the moment **subject** stays a one-line summary so the
-   moment list is scannable.
+   ```bash
+   curl --fail-with-body -X POST \
+        -H "Cookie: session=$(cat ~/.config/helmlog/pi-session-cookie)" \
+        -H "Content-Type: application/json" --data @{json_file} \
+        https://corvo105.helmlog.org/api/sessions/{race_id}/moments
+   ```
+
+   Anchor at the gun, or `start_utc` + 5 min if there is no gun event. A
+   201 response is the new moment; take `id` from it for step 6. The moment
+   is authored by the cookie's user, and other crew may get a "new moment"
+   notification. If the call fails, show the error and stop: don't fall
+   back to writing SQL on the live DB.
+
+   The full markdown debrief goes in `first_comment` (rich text
+   supported); `subject` stays a one-line summary so the moment list is
+   scannable.
 
 6. **Report the URL.** Tell the user the moment was created and give
    them the deep link:
@@ -251,19 +253,20 @@ before:
 - Do not modify any other tables (e.g., don't auto-update settings).
 - Do not create more than one debrief moment per race. Check first:
   ```sql
-  SELECT id FROM moments WHERE session_id={race_id} AND source='auto'
+  SELECT id FROM moments WHERE session_id={race_id}
    AND subject LIKE 'Post-race debrief%' LIMIT 1;
   ```
-  If one exists, ask the user before creating another (offer to UPDATE
-  the comment body instead).
+  If one exists, ask the user before creating another (offer to edit
+  the existing comment with `PUT /api/comments/{comment_id}`, body
+  `{"body": "..."}`, instead).
 - Do not run this against practice sessions unless explicitly asked.
-- Do not write to the DB if the user hasn't confirmed in step 1.
+- Do not write to the live system until the race is confirmed (step 1).
 - Do not paraphrase transcript content. If you quote a crewmember,
   use their exact words and timestamp. If you can't find a clean
   quote that supports a claim, drop the claim instead of inventing
   one.
 - Do not include the full transcript text in the debrief — it'll be
-  thousands of words. Curate to 3–6 high-signal callouts.
+  thousands of words. Curate to the few highest-signal callouts.
 - Do not auto-trigger transcription for sessions with `error` status —
   the user may have a reason (e.g., bad audio).
 

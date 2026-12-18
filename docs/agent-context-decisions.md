@@ -24,6 +24,31 @@ purpose.
 Entries written before #872 use the older Chose/Why shape. Add the last two
 fields when an old decision is revisited.
 
+## Decision: apply the 2026-12-18 prompt audit
+
+**Chose:** numeric length caps in `/architecture` and `/debrief` became
+audience framing; `/debrief` asks for confirmation only when it guessed the
+race, and posts the moment through the API instead of SQL on the live DB;
+`/diagnose` says it may restart `helmlog` in phase 2; the manual-restart rule in
+`AGENTS.md` is limited to by-hand dependency changes on the Pi. The `tdd`
+anti-rationalization row that duplicated its "Lint and types" section was
+removed; the rest of those tables stay until measured (next entry).
+
+**Why:** stale facts, rules that contradicted each other, and caps tuned to
+older models.
+
+**Expected effect:** existing eval cases still pass, and debriefs post without a
+direct write to the live DB.
+
+**Verified by:** partly. The `2026-12-18-claude-opus-5-5.md` files under each
+skill's `evals/results/` cover `architecture`, `diagnose`, `pr-checklist` and
+`tdd`. `pr-checklist` is the only one with an earlier run to compare, and has no
+newly failing case. The other three are first runs. Two of their failures
+(`no-data-full-diagnosis`, `storage-feature-test-first`) were repeated on the
+pre-edit text and occur there too. Two more come from cases that no longer match
+the code. `debrief` has no eval cases, and its new API posting step has not been
+exercised.
+
 ## Decision: anti-rationalization tables in `tdd`, `pr-checklist`, `data-license` (#778)
 
 **Chose:** each of the three skills has a table pairing an excuse for skipping
