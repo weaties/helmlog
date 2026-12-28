@@ -3,6 +3,7 @@
 
 {% block extra_css %}
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+<link rel="stylesheet" href="/static/vendor/highlight-github-dark.min.css?v={{ git_sha }}"/>
 <style>
 .field{background:var(--bg-input);border:1px solid var(--accent-strong);border-radius:6px;color:var(--text-primary)}
 .track-map{height:350px;border-radius:8px;transition:height .15s ease}
@@ -70,7 +71,36 @@
 .comment-author{color:var(--accent);font-weight:600;font-size:.75rem}
 .comment-time{color:var(--text-secondary);font-size:.7rem;margin-left:4px}
 .comment-edited{color:var(--text-secondary);font-size:.65rem;font-style:italic}
-.comment-body{color:var(--text-primary);margin-top:2px;white-space:pre-wrap}
+.comment-body{color:var(--text-primary);margin-top:2px;overflow-wrap:anywhere}
+/* Rendered GitHub-Flavored Markdown in comment bodies (#809). Tight vertical
+   rhythm so a one-liner still reads like a one-liner. */
+.comment-body>*:first-child{margin-top:0}
+.comment-body>*:last-child{margin-bottom:0}
+.comment-body p{margin:.4em 0}
+.comment-body h1,.comment-body h2,.comment-body h3,.comment-body h4,.comment-body h5,.comment-body h6{margin:.6em 0 .3em;line-height:1.25;font-weight:600}
+.comment-body h1{font-size:1.15rem}
+.comment-body h2{font-size:1.05rem}
+.comment-body h3{font-size:.95rem}
+.comment-body h4,.comment-body h5,.comment-body h6{font-size:.85rem}
+.comment-body ul,.comment-body ol{margin:.4em 0;padding-left:1.4em}
+.comment-body li{margin:.15em 0}
+.comment-body a{color:var(--accent);text-decoration:underline}
+.comment-body code{background:var(--bg-input);border-radius:3px;padding:.1em .35em;font-size:.85em;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.comment-body pre{background:var(--bg-input);border:1px solid var(--border);border-radius:6px;padding:8px 10px;overflow-x:auto;margin:.5em 0}
+.comment-body pre code{background:none;border:0;padding:0;font-size:.8rem;white-space:pre}
+.comment-body blockquote{margin:.5em 0;padding:.1em .8em;border-left:3px solid var(--border);color:var(--text-secondary)}
+.comment-body table{border-collapse:collapse;margin:.5em 0;font-size:.78rem}
+.comment-body th,.comment-body td{border:1px solid var(--border);padding:3px 8px;text-align:left}
+.comment-body th{background:var(--bg-input);font-weight:600}
+.comment-body hr{border:0;border-top:1px solid var(--border);margin:.7em 0}
+.comment-body img{max-width:100%}
+.comment-body .contains-task-list{list-style:none;padding-left:.6em}
+.comment-body .task-list-item-checkbox{margin-right:.4em;vertical-align:middle}
+.comment-body .comment-edit-textarea{width:100%;box-sizing:border-box;background:var(--bg-input);border:1px solid var(--border);border-radius:4px;color:var(--text-primary);padding:4px 8px;font-size:.8rem;resize:vertical;min-height:60px;font-family:inherit}
+.comment-body .comment-edit-actions{display:flex;gap:6px;margin-top:4px}
+.btn-edit-comment{background:none;border:1px solid var(--border);color:var(--text-secondary);border-radius:4px;padding:4px 10px;font-size:.72rem;cursor:pointer}
+.btn-edit-comment:hover{border-color:var(--accent);color:var(--accent)}
+.comment-edit-cancel{background:none;color:var(--text-secondary)}
 .thread-form input,.thread-form select,.thread-form textarea{background:var(--bg-input);border:1px solid var(--border);border-radius:4px;color:var(--text-primary);padding:4px 8px;font-size:.8rem;width:100%;box-sizing:border-box}
 .thread-form textarea{resize:vertical;min-height:60px}
 .btn-thread{background:var(--border);color:var(--accent);border:none;border-radius:4px;padding:4px 12px;font-size:.78rem;cursor:pointer}
@@ -146,11 +176,22 @@ body.live-race #session-tags-row{display:none!important}
   data-live="{{ '1' if live else '' }}"
   style="display:none"></div>
 
-<a href="/history" class="back-link">&larr; History</a>
+{% if user_role == "coach" %}<a href="/coach" class="back-link">&larr; Shared races</a>{% else %}<a href="/history" class="back-link">&larr; History</a>{% endif %}
 
 {% if renamed_from %}
 <div class="card" style="background:var(--bg-secondary);border:1px dashed var(--accent-strong);font-size:.78rem;color:var(--text-secondary);margin-bottom:8px">
   Renamed from <code>{{ renamed_from }}</code> — old bookmarks will continue to redirect here for 30 days.
+</div>
+{% endif %}
+
+{# Clock provenance (#794): warn when the recording's time base is suspect. #}
+{% if (clock_flag or '') in ('unverified', 'ref_lost') %}
+<div class="stale-banner" style="margin-bottom:8px">
+  <span>⚠ Recording clock {{ 'had no GPS time reference' if clock_flag == 'unverified' else 'lost its GPS time reference mid-session' }} — timestamps come from the device clock and may not match true UTC. Cross-check against external sources (results, video, Vakaros) before trusting absolute times.</span>
+</div>
+{% elif (clock_flag or '') == 'corrected' %}
+<div class="card" style="background:var(--bg-secondary);border:1px dashed var(--warning);font-size:.78rem;color:var(--text-secondary);margin-bottom:8px">
+  ⏱ This recording's device clock was off; timestamps were automatically corrected to GPS time.
 </div>
 {% endif %}
 
@@ -167,12 +208,22 @@ body.live-race #session-tags-row{display:none!important}
             style="background:none;border:1px solid var(--border);color:var(--text-secondary);border-radius:4px;padding:4px 10px;font-size:.75rem;cursor:pointer">
       Rename
     </button>
+    <button id="coach-share-btn"
+            type="button"
+            data-label="Coach link — {{ session_name }}"
+            onclick="openCoachShareDialog({sessionIds: [{{ session_id }}], label: this.dataset.label, landingPath: location.pathname})"
+            title="Create an expiring, read-only link for a coach"
+            style="background:none;border:1px solid var(--border);color:var(--text-secondary);border-radius:4px;padding:4px 10px;font-size:.75rem;cursor:pointer">
+      Share with coach
+    </button>
     {% endif %}
   </div>
+  {% if user_role != "coach" %}
   <div id="session-tags-row" style="margin-top:8px">
     <div style="font-size:.72rem;color:var(--text-secondary);margin-bottom:4px">Tags</div>
     <tag-picker entity-type="session" entity-id="{{ session_id }}"></tag-picker>
   </div>
+  {% endif %}
 </div>
 
 <div id="video-container" class="card" style="display:none">
@@ -190,6 +241,10 @@ body.live-race #session-tags-row{display:none!important}
   </div>
   <div id="yt-player-wrap" style="position:relative;aspect-ratio:16/9;border-radius:8px;overflow:hidden">
     <div id="yt-player" style="width:100%;height:100%"></div>
+    <!-- Drag-to-pan for 360° videos (#844). Shown only for spherical videos;
+         leaves YouTube's bottom control bar uncovered. -->
+    <div id="yt-pan-layer" title="Drag to look around · click to play/pause"
+      style="display:none;position:absolute;top:0;left:0;right:0;bottom:48px;cursor:grab;touch-action:none"></div>
   </div>
 </div>
 
@@ -506,7 +561,7 @@ body.live-race #session-tags-row{display:none!important}
 <div class="card" id="maneuvers-card" style="display:none">
   <div style="display:flex;align-items:center;justify-content:space-between">
     <div class="section-title" style="margin-bottom:0" onclick="toggleSection('maneuvers')">Maneuvers <span id="maneuvers-toggle">&#9660;</span></div>
-    <button id="detect-maneuvers-btn" onclick="detectManeuvers()" style="font-size:.72rem;color:var(--accent);background:none;border:none;cursor:pointer;padding:2px 0">&#8635; Detect</button>
+    {% if user_role != "coach" %}<button id="detect-maneuvers-btn" onclick="detectManeuvers()" style="font-size:.72rem;color:var(--accent);background:none;border:none;cursor:pointer;padding:2px 0">&#8635; Detect</button>{% endif %}
   </div>
   <div class="section-body" id="maneuvers-body" style="margin-top:6px"></div>
 </div>
@@ -541,8 +596,17 @@ body.live-race #session-tags-row{display:none!important}
 <script src="/static/tag-picker.js?v={{ git_sha }}"></script>
 <script src="/static/anchor-picker.js?v={{ git_sha }}"></script>
 <script src="/static/maneuver_viz.js?v={{ git_sha }}"></script>
+<script src="/static/video_pan.js?v={{ git_sha }}"></script>
+<!-- Markdown rendering for comment bodies (#809): vendored, no build step.
+     Load before session.js so `markdownit`, `DOMPurify`, `hljs`, and
+     `markdownitTaskLists` are global when renderMarkdown() first runs. -->
+<script src="/static/vendor/markdown-it.min.js?v={{ git_sha }}"></script>
+<script src="/static/vendor/markdown-it-task-lists.min.js?v={{ git_sha }}"></script>
+<script src="/static/vendor/purify.min.js?v={{ git_sha }}"></script>
+<script src="/static/vendor/highlight.min.js?v={{ git_sha }}"></script>
 <script src="/static/session.js?v={{ git_sha }}"></script>
-<script src="/static/llm.js?v={{ git_sha }}"></script>
+{% if user_role == "admin" %}<script src="/static/coach_share.js?v={{ git_sha }}"></script>{% endif %}
+{% if user_role != "coach" %}<script src="/static/llm.js?v={{ git_sha }}"></script>{% endif %}
 <script>
 async function renameSession() {
   const sessionId = document.getElementById('app-config').dataset.sessionId;

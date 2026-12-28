@@ -12,7 +12,7 @@ import json
 import os
 import time
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 
@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from helmlog.vakaros import VakarosSession
 
 from helmlog.anchors import AnchorError
+from helmlog.clock_sync import IMPORT_SKEW_OK_S, ClockFlag
 from helmlog.nmea2000 import (
     AttitudeRecord,
     COGSOGRecord,
@@ -116,6 +117,23 @@ def _parse_utc(s: str | None) -> datetime | None:
     return dt.astimezone(UTC)
 
 
+def _reconcile_end_utc(proposed: datetime, last_data: datetime | None, grace_s: float) -> datetime:
+    """Resolve a race's end time, anchoring to the last real data point when a
+    data gap precedes the requested end — power/instrument loss before the race
+    was stopped (#785).
+
+    - No telemetry at all → keep ``proposed`` (nothing to anchor to).
+    - ``proposed`` more than ``grace_s`` after ``last_data`` → use ``last_data``
+      (the boat stopped reporting; everything after is empty wall-clock time).
+    - Otherwise (data still flowing within ``grace_s``) → keep ``proposed``.
+    """
+    if last_data is None:
+        return proposed
+    if (proposed - last_data).total_seconds() > grace_s:
+        return last_data
+    return proposed
+
+
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
@@ -128,6 +146,18 @@ class StorageConfig:
     db_path: str = field(default_factory=lambda: os.environ.get("DB_PATH", "data/logger.db"))
     rudder_storage_hz: float = field(
         default_factory=lambda: float(os.environ.get("RUDDER_STORAGE_HZ", "2"))
+    )
+    # Race-close reconciliation (#785). When the wall-clock end is more than
+    # ``close_grace_s`` after the last recorded data point, the race is closed
+    # at the last data point instead (power/instrument loss before stop).
+    close_grace_s: float = field(
+        default_factory=lambda: float(os.environ.get("RACE_CLOSE_GRACE_S", "120"))
+    )
+    # On boot, an open race whose last data is older than this is treated as
+    # stale (overnight power loss) and closed; a smaller gap is a quick reboot
+    # mid-race and recording resumes into the same race.
+    boot_resume_window_s: float = field(
+        default_factory=lambda: float(os.environ.get("RACE_BOOT_RESUME_WINDOW_S", "600"))
     )
 
 
@@ -203,7 +233,7 @@ _LIVE_KEYS = (
 # Schema version & migrations
 # ---------------------------------------------------------------------------
 
-_CURRENT_VERSION: int = 86
+_CURRENT_VERSION: int = 89
 
 _MIGRATIONS: dict[int, str] = {
     1: """
@@ -2133,12 +2163,74 @@ _MIGRATIONS: dict[int, str] = {
         ALTER TABLE races ADD COLUMN gear_preset TEXT;
         ALTER TABLE users ADD COLUMN gear_default_lbs REAL;
     """,
+    87: """
+        -- GPS-clock provenance per live recording (#794). The Signal K server
+        -- runs on the Pi, so delta timestamps inherit the host clock, and an
+        -- unsynced boot can stamp a whole recording at the wrong UTC. The
+        -- logger now disciplines record timestamps to GPS time and records the
+        -- outcome here as synced, corrected, unverified, or ref_lost.
+        -- NULL = legacy/imported race (time base not tracked) so no banner.
+        -- (Migration comments must avoid semicolons -- the splitter cuts on them.)
+        ALTER TABLE races ADD COLUMN clock_flag TEXT;
+    """,
+    88: """
+        -- Instrument timer-PGN audit (docs/specs/pgn-audit.md, #789).
+        -- Append-only observation log of B&G/Simrad race-timer PGNs seen on
+        -- the bus, used to confirm Triton2 hardware support from the web UI.
+        -- Read-only and admin-only. Pruned to the newest rows on each insert.
+        CREATE TABLE IF NOT EXISTS pgn_audit (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            observed_at  TEXT NOT NULL,
+            pgn          INTEGER NOT NULL,
+            source_addr  INTEGER NOT NULL,
+            action       TEXT,
+            minutes      INTEGER,
+            decoded      INTEGER NOT NULL DEFAULT 0,
+            raw_hex      TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_pgn_audit_observed_at ON pgn_audit (observed_at);
+    """,
+    89: """
+        -- Coach access grants (#848, spec on the issue). A grant gives a coach
+        -- time-limited, read-only access to selected races. kind is 'account'
+        -- (coach signs in, matched by coach_email to a user with role coach)
+        -- or 'link' (no account, token stored as a SHA-256 hash, #849).
+        -- all_sessions = 1 covers every race while the grant is active.
+        -- allow_video is the boat owner's explicit opt-in to YouTube links.
+        -- State (scheduled / active / expired / revoked) is computed from
+        -- starts_at, expires_at and revoked_at at request time.
+        CREATE TABLE IF NOT EXISTS coach_grants (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            kind          TEXT    NOT NULL CHECK (kind IN ('account', 'link')),
+            label         TEXT    NOT NULL,
+            coach_email   TEXT,
+            token_hash    TEXT    UNIQUE,
+            all_sessions  INTEGER NOT NULL DEFAULT 0,
+            allow_video   INTEGER NOT NULL DEFAULT 0,
+            landing_path  TEXT,
+            starts_at     TEXT    NOT NULL,
+            expires_at    TEXT    NOT NULL,
+            revoked_at    TEXT,
+            created_by    INTEGER REFERENCES users(id) ON DELETE SET NULL,
+            created_at    TEXT    NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_coach_grants_email ON coach_grants (coach_email);
+        CREATE TABLE IF NOT EXISTS coach_grant_sessions (
+            grant_id    INTEGER NOT NULL REFERENCES coach_grants(id) ON DELETE CASCADE,
+            session_id  INTEGER NOT NULL REFERENCES races(id) ON DELETE CASCADE,
+            PRIMARY KEY (grant_id, session_id)
+        );
+    """,
 }
 
 # Retention window for retired slugs (#449). Requests for a retired slug 301
 # to the current slug while the retirement is within this window; beyond it
 # they 404.
 RACE_SLUG_RETENTION_DAYS: int = 30
+
+# Cap on the pgn_audit observation log (#789) so a long validation session on
+# the Pi can't grow the table without bound. Pruned to this many newest rows.
+_PGN_AUDIT_MAX_ROWS: int = 2000
 
 
 def _split_migration_sql(sql: str) -> list[str]:
@@ -2194,6 +2286,13 @@ class Storage:
         # Active race id, if any. Maintained by start_race / end_race. Used
         # to tag WS position broadcasts so clients can filter by race.
         self._active_race_id: int | None = None
+        # Live GPS-clock discipline, mirrored from the SK reader by the
+        # recording loop (#794 follow-up). Web routes stamp recording-correlated
+        # timestamps (race/audio boundaries) through ``disciplined_now`` so an
+        # unsynced-boot Pi clock can't skew the race window away from the
+        # GPS-disciplined telemetry — the race-203 split.
+        self._clock_offset_s: float = 0.0
+        self._clock_apply: bool = False
         self._live: dict[str, float | None] = dict.fromkeys(_LIVE_KEYS)
         self._live_tw_ref: int | None = None
         self._live_tw_angle_raw: float | None = None
@@ -2285,6 +2384,50 @@ class Storage:
     def session_active(self) -> bool:
         """True when a race or practice session is currently in progress."""
         return self._session_active
+
+    @property
+    def active_race_id(self) -> int | None:
+        """Id of the race currently being recorded, or None when idle (#794)."""
+        return self._active_race_id
+
+    # ------------------------------------------------------------------
+    # GPS-clock discipline for web-route timestamps (#794 follow-up)
+    # ------------------------------------------------------------------
+
+    def update_clock(self, offset_s: float, flag: ClockFlag) -> None:
+        """Mirror the live SK reader's GPS-clock offset onto the storage
+        singleton so web routes can stamp recording-correlated timestamps on the
+        same time base as the telemetry stream.
+
+        The offset is *applied* only when the reader is actively disciplining
+        (``corrected``/``ref_lost``) — exactly ``ClockDiscipliner.apply``'s rule.
+        When the host is trusted (``synced``) or no GPS reference exists yet
+        (``unverified``), routes fall back to raw host time. Called by the
+        recording loop whenever the reader's clock state changes.
+        """
+        self._clock_offset_s = offset_s
+        self._clock_apply = flag in (ClockFlag.CORRECTED, ClockFlag.REF_LOST)
+
+    def discipline_ts(self, host_ts: datetime) -> datetime:
+        """Return the GPS-disciplined equivalent of a host timestamp.
+
+        Mirrors :meth:`helmlog.clock_sync.ClockDiscipliner.apply` so a record
+        stamped by a web route lands on the same time base as the live
+        telemetry stream.
+        """
+        if self._clock_apply:
+            return host_ts + timedelta(seconds=self._clock_offset_s)
+        return host_ts
+
+    def disciplined_now(self) -> datetime:
+        """``datetime.now(UTC)`` disciplined to GPS time (#794 follow-up).
+
+        Web routes use this in place of ``datetime.now(UTC)`` when stamping
+        recording-correlated boundaries (race start/end, audio sessions) so an
+        unsynced-boot Pi clock can't skew the race window away from its own
+        GPS-disciplined telemetry.
+        """
+        return self.discipline_ts(datetime.now(UTC))
 
     # ------------------------------------------------------------------
     # In-memory live instrument cache (always updated, no DB I/O)
@@ -2521,9 +2664,7 @@ class Storage:
             except Exception:
                 logger.warning("Failed to open read connection; falling back to single connection")
                 self._read_db = None
-        current = await self.get_current_race()
-        self._session_active = current is not None
-        self._active_race_id = current.id if current is not None else None
+        await self._reconcile_open_race_on_boot()
         await self.refresh_smoothing()
         await self.refresh_leeway_k()
         await self.refresh_compass_offsets()
@@ -3744,8 +3885,10 @@ class Storage:
             (
                 session.file_path,
                 session.device_name,
-                session.start_utc.isoformat(),
-                session.end_utc.isoformat() if session.end_utc else None,
+                # Discipline the recorder's host-clock stamp to GPS time so audio
+                # boundaries stay consistent with the telemetry stream (#794).
+                self.discipline_ts(session.start_utc).isoformat(),
+                self.discipline_ts(session.end_utc).isoformat() if session.end_utc else None,
                 session.sample_rate,
                 session.channels,
                 race_id,
@@ -3813,11 +3956,14 @@ class Storage:
         )
 
     async def update_audio_session_end(self, session_id: int, end_utc: datetime) -> None:
-        """Set the end_utc for an existing audio session row."""
+        """Set the end_utc for an existing audio session row.
+
+        ``end_utc`` is disciplined to GPS time so it stays on the same time base
+        as the session's ``start_utc`` and the telemetry stream (#794)."""
         db = self._conn()
         await db.execute(
             "UPDATE audio_sessions SET end_utc = ? WHERE id = ?",
-            (end_utc.isoformat(), session_id),
+            (self.discipline_ts(end_utc).isoformat(), session_id),
         )
         await db.commit()
         logger.debug("Audio session {} end_utc updated", session_id)
@@ -3961,17 +4107,28 @@ class Storage:
 
         db = self._conn()
 
-        # Close any open race for this UTC date
+        # Close any open race for this UTC date. If its data stopped well before
+        # this new start (power loss before the prior race was ended), anchor its
+        # end to its last data point rather than spanning to the new gun (#785).
         open_cur = await db.execute(
             "SELECT id FROM races WHERE date = ? AND end_utc IS NULL",
             (date_str,),
         )
         open_row = await open_cur.fetchone()
+        auto_closed: tuple[int, datetime, float] | None = None
         if open_row is not None:
+            prior_last = await self.last_record_utc(open_row["id"])
+            prior_end = _reconcile_end_utc(start_utc, prior_last, self._config.close_grace_s)
             await db.execute(
                 "UPDATE races SET end_utc = ? WHERE id = ?",
-                (start_utc.isoformat(), open_row["id"]),
+                (prior_end.isoformat(), open_row["id"]),
             )
+            if prior_end != start_utc and prior_last is not None:
+                auto_closed = (
+                    open_row["id"],
+                    prior_end,
+                    (start_utc - prior_last).total_seconds() / 60,
+                )
 
         # Insert with NULL slug first; we compute and assign the final slug
         # after the insert so the empty-name fallback can use the row id.
@@ -3987,6 +4144,22 @@ class Storage:
         await db.execute("UPDATE races SET slug = ? WHERE id = ?", (slug, cur.lastrowid))
         await db.commit()
         await self._invalidate_race_cache(cur.lastrowid)
+        if auto_closed is not None:
+            prior_id, prior_end, gap_min = auto_closed
+            await self._invalidate_race_cache(prior_id)
+            logger.warning(
+                "Race {} auto-closed at last data {} on new race start ({:.0f} min gap)",
+                prior_id,
+                prior_end.isoformat(),
+                gap_min,
+            )
+            await self.log_action(
+                "race_auto_close",
+                detail=(
+                    f"Race {prior_id} closed at {prior_end.isoformat()} "
+                    f"(power loss suspected, {gap_min:.0f} min gap) on new race start"
+                ),
+            )
         logger.info("Race started: {} (id={}) type={}", name, cur.lastrowid, session_type)
         self._session_active = True
         self._active_race_id = cur.lastrowid
@@ -4002,8 +4175,100 @@ class Storage:
             slug=slug,
         )
 
-    async def end_race(self, race_id: int, end_utc: datetime) -> None:
-        """Set end_utc on the given race row."""
+    # Telemetry tables carrying a race_id; each is indexed by race_id so the
+    # per-race MAX(ts) below is an indexed lookup, not a scan (#785).
+    _TELEMETRY_TABLES = ("positions", "cogsog", "winds", "speeds", "headings", "depths")
+
+    async def last_record_utc(self, race_id: int) -> datetime | None:
+        """Latest telemetry timestamp recorded for a race, or None if it has no
+        data (#785). Used to anchor a race's end to when data actually stopped."""
+        union = " UNION ALL ".join(
+            f"SELECT MAX(ts) AS m FROM {t} WHERE race_id = ?" for t in self._TELEMETRY_TABLES
+        )
+        cur = await self._read_conn().execute(
+            f"SELECT MAX(m) FROM ({union})",  # noqa: S608 — table names from a fixed tuple
+            tuple([race_id] * len(self._TELEMETRY_TABLES)),
+        )
+        row = await cur.fetchone()
+        return _parse_utc(row[0]) if row and row[0] else None
+
+    async def _record_span_utc(self, race_id: int) -> tuple[datetime, datetime] | None:
+        """(earliest, latest) telemetry timestamp for a race, or None when it has
+        no data. The span the race's boundaries should bracket (#794 follow-up)."""
+        lo_union = " UNION ALL ".join(
+            f"SELECT MIN(ts) AS m FROM {t} WHERE race_id = ?" for t in self._TELEMETRY_TABLES
+        )
+        hi_union = " UNION ALL ".join(
+            f"SELECT MAX(ts) AS m FROM {t} WHERE race_id = ?" for t in self._TELEMETRY_TABLES
+        )
+        params = tuple([race_id] * len(self._TELEMETRY_TABLES))
+        cur = await self._read_conn().execute(
+            f"SELECT MIN(m), MAX(m) FROM ("  # noqa: S608 — table names from a fixed tuple
+            f"SELECT m FROM ({lo_union}) UNION ALL SELECT m FROM ({hi_union}))",
+            params + params,
+        )
+        row = await cur.fetchone()
+        if not row or row[0] is None or row[1] is None:
+            return None
+        first, last = _parse_utc(row[0]), _parse_utc(row[1])
+        if first is None or last is None:
+            return None
+        return first, last
+
+    async def _flag_boundary_clock_skew(self, race_id: int, end_utc: datetime) -> None:
+        """Flag a race whose start/end boundaries disagree with its own telemetry.
+
+        PR #795 disciplines the recording stream to GPS time but a race marked or
+        ended on an unsynced host clock still gets host-time boundaries (the
+        race-203 split: a window 2630s behind its own GPS-correct data). The
+        Vakaros track cross-check (:meth:`_flag_import_clock_skew`) can't catch
+        this — it validates the track, which is already correct — so we compare
+        the boundaries against the recorded data directly.
+
+        The boundaries must bracket the telemetry: data stamped *after* the
+        recorded end, or *well after* the recorded start, means the boundary
+        clock was wrong. When the skew clears ``IMPORT_SKEW_OK_S`` we log it and
+        set ``unverified`` so the session page warns — the same surfacing the
+        track cross-check uses. No telemetry → nothing to compare, leave as-is.
+        """
+        span = await self._record_span_utc(race_id)
+        if span is None:
+            return
+        first, last = span
+        db = self._conn()
+        cur = await db.execute("SELECT start_utc FROM races WHERE id = ?", (race_id,))
+        row = await cur.fetchone()
+        if row is None:
+            return
+        start_utc = _parse_utc(row["start_utc"])
+        if start_utc is None:
+            return
+        # Positive = boundary stamped behind the data it brackets (the skew).
+        # End-after-data and start-before-data are the normal, ignored cases.
+        skew_s = max(
+            (first - start_utc).total_seconds(),
+            (last - end_utc).total_seconds(),
+        )
+        if skew_s <= IMPORT_SKEW_OK_S:
+            return
+        logger.warning(
+            "Race {} clock skew: boundaries {:+.0f}s behind their own telemetry "
+            "— race window host-stamped while the recording was GPS-disciplined (#794)",
+            race_id,
+            skew_s,
+        )
+        await db.execute(
+            "UPDATE races SET clock_flag = ? WHERE id = ?",
+            (ClockFlag.UNVERIFIED.value, race_id),
+        )
+        await db.commit()
+        await self._invalidate_race_cache(race_id)
+
+    async def _close_race(
+        self, race_id: int, end_utc: datetime, *, auto_close_reason: str | None
+    ) -> None:
+        """Write end_utc, invalidate cache, clear active state. When
+        ``auto_close_reason`` is set, also log + audit it for admin review (#785)."""
         db = self._conn()
         await db.execute(
             "UPDATE races SET end_utc = ? WHERE id = ?",
@@ -4011,10 +4276,71 @@ class Storage:
         )
         await db.commit()
         await self._invalidate_race_cache(race_id)
+        await self._flag_boundary_clock_skew(race_id, end_utc)
         self._session_active = False
         if self._active_race_id == race_id:
             self._active_race_id = None
-        logger.info("Race {} ended at {}", race_id, end_utc.isoformat())
+        if auto_close_reason is not None:
+            logger.warning(
+                "Race {} auto-closed at {} ({})", race_id, end_utc.isoformat(), auto_close_reason
+            )
+            await self.log_action(
+                "race_auto_close",
+                detail=f"Race {race_id} closed at {end_utc.isoformat()} ({auto_close_reason})",
+            )
+        else:
+            logger.info("Race {} ended at {}", race_id, end_utc.isoformat())
+
+    async def end_race(self, race_id: int, end_utc: datetime) -> None:
+        """Close a race. When a data gap precedes ``end_utc`` (power/instrument
+        loss before the race was stopped), anchor the end to the last real data
+        point instead of the requested time — #785."""
+        last = await self.last_record_utc(race_id)
+        resolved = _reconcile_end_utc(end_utc, last, self._config.close_grace_s)
+        reason: str | None = None
+        if resolved != end_utc and last is not None:
+            gap_min = (end_utc - last).total_seconds() / 60
+            reason = f"power loss suspected, {gap_min:.0f} min data gap"
+        await self._close_race(race_id, resolved, auto_close_reason=reason)
+
+    async def _reconcile_open_race_on_boot(self) -> None:
+        """Resolve an open race found at startup (#785, decision table B):
+
+        - no open race → idle.
+        - open, no data at all → delete it (started, power died before any record).
+        - open, last data older than ``boot_resume_window_s`` → stale (e.g.
+          overnight power loss): close at last data, do not resume into it.
+        - open, recent data → quick reboot mid-race: keep active, resume recording.
+        """
+        current = await self.get_current_race()
+        if current is None:
+            self._session_active = False
+            self._active_race_id = None
+            return
+        last = await self.last_record_utc(current.id)
+        if last is None:
+            await self.delete_race_session(current.id)
+            logger.warning("Boot: deleted open race {} with no recorded data", current.id)
+            await self.log_action(
+                "race_auto_close",
+                detail=f"Race {current.id} deleted on boot (open, no data recorded)",
+            )
+            self._session_active = False
+            self._active_race_id = None
+            return
+        gap_s = (datetime.now(UTC) - last).total_seconds()
+        if gap_s >= self._config.boot_resume_window_s:
+            await self._close_race(
+                current.id,
+                last,
+                auto_close_reason=f"stale open race on boot, {gap_s / 60:.0f} min since last data",
+            )
+        else:
+            self._session_active = True
+            self._active_race_id = current.id
+            logger.info(
+                "Boot: resuming active race {} ({:.0f}s since last data)", current.id, gap_s
+            )
 
     async def set_race_start_utc(self, race_id: int, start_utc: datetime) -> None:
         """Update the start_utc of a race (#644 — gun anchors session start).
@@ -4032,6 +4358,21 @@ class Storage:
         await db.commit()
         await self._invalidate_race_cache(race_id)
         logger.info("Race {} start_utc anchored to gun at {}", race_id, start_utc.isoformat())
+
+    async def set_race_clock_flag(self, race_id: int, clock_flag: str) -> None:
+        """Persist the GPS-clock provenance of a live recording (#794).
+
+        Called by the logger as the recording's clock state evolves
+        (``unverified`` → ``synced``/``corrected``/``ref_lost``). Idempotent:
+        the logger only calls this when the flag changes.
+        """
+        db = self._conn()
+        await db.execute(
+            "UPDATE races SET clock_flag = ? WHERE id = ?",
+            (clock_flag, race_id),
+        )
+        await db.commit()
+        await self._invalidate_race_cache(race_id)
 
     async def rename_race(
         self,
@@ -4394,10 +4735,12 @@ class Storage:
             session_type=row["session_type"],
             slug=row["slug"] or "",
             renamed_at=(datetime.fromisoformat(row["renamed_at"]) if row["renamed_at"] else None),
+            clock_flag=row["clock_flag"],
         )
 
     _RACE_COLS = (
-        "id, name, event, race_num, date, start_utc, end_utc, session_type, slug, renamed_at"
+        "id, name, event, race_num, date, start_utc, end_utc, session_type, slug, renamed_at,"
+        " clock_flag"
     )
 
     async def get_race(self, race_id: int) -> Race | None:
@@ -4730,6 +5073,104 @@ class Storage:
             for r in rows
         ]
 
+    # ------------------------------------------------------------------
+    # PGN audit (migration 88, #789) — instrument timer-PGN observations
+    # ------------------------------------------------------------------
+
+    async def record_pgn_observation(
+        self,
+        *,
+        observed_at: datetime,
+        pgn: int,
+        source_addr: int,
+        raw_hex: str,
+        action: str | None = None,
+        minutes: int | None = None,
+    ) -> None:
+        """Append one timer-PGN observation; prune to the newest rows.
+
+        ``action`` is the decoded command (set/start/stop/reset/nearest_minute)
+        or None when the frame reassembled but did not decode — ``raw_hex`` is
+        kept either way so a differing instrument layout can be adapted later.
+        """
+        db = self._conn()
+        await db.execute(
+            "INSERT INTO pgn_audit"
+            " (observed_at, pgn, source_addr, action, minutes, decoded, raw_hex)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                observed_at.isoformat(),
+                pgn,
+                source_addr,
+                action,
+                minutes,
+                1 if action is not None else 0,
+                raw_hex,
+            ),
+        )
+        # Bounded log: drop everything older than the newest _PGN_AUDIT_MAX_ROWS.
+        await db.execute(
+            "DELETE FROM pgn_audit WHERE id <= (  SELECT MAX(id) - ? FROM pgn_audit)",
+            (_PGN_AUDIT_MAX_ROWS,),
+        )
+        await db.commit()
+
+    async def get_pgn_audit_summary(self, recent_limit: int = 30) -> dict[str, Any]:
+        """Return per-PGN counts plus the most recent observations.
+
+        Shape::
+
+            {
+              "pgns": {130845: {"frames": int, "decoded": int,
+                                "source_addrs": [int], "last_observed_at": str|None},
+                       130850: {...}},
+              "recent": [{"observed_at", "pgn", "source_addr", "action",
+                          "minutes", "decoded", "raw_hex"}, ...],  # newest first
+              "total": int,
+            }
+        """
+        db = self._read_conn()
+        pgns: dict[int, dict[str, Any]] = {}
+        cur = await db.execute(
+            "SELECT pgn, COUNT(*), SUM(decoded), MAX(observed_at)  FROM pgn_audit GROUP BY pgn"
+        )
+        for pgn, frames, decoded, last in await cur.fetchall():
+            cur2 = await db.execute(
+                "SELECT DISTINCT source_addr FROM pgn_audit WHERE pgn = ? ORDER BY source_addr",
+                (pgn,),
+            )
+            addrs = [int(a[0]) for a in await cur2.fetchall()]
+            pgns[int(pgn)] = {
+                "frames": int(frames),
+                "decoded": int(decoded or 0),
+                "source_addrs": addrs,
+                "last_observed_at": last,
+            }
+        cur3 = await db.execute(
+            "SELECT observed_at, pgn, source_addr, action, minutes, decoded, raw_hex"
+            "  FROM pgn_audit ORDER BY id DESC LIMIT ?",
+            (recent_limit,),
+        )
+        recent = [
+            {
+                "observed_at": r[0],
+                "pgn": int(r[1]),
+                "source_addr": int(r[2]),
+                "action": r[3],
+                "minutes": r[4],
+                "decoded": bool(r[5]),
+                "raw_hex": r[6],
+            }
+            for r in await cur3.fetchall()
+        ]
+        cur4 = await db.execute("SELECT COUNT(*) FROM pgn_audit")
+        total_row = await cur4.fetchone()
+        return {
+            "pgns": pgns,
+            "recent": recent,
+            "total": int(total_row[0]) if total_row else 0,
+        }
+
     async def list_races_for_date(self, date_str: str) -> list[Race]:
         """Return all races for a UTC date string, ordered by start_utc ASC."""
         db = self._read_conn()
@@ -4828,7 +5269,11 @@ class Storage:
                 f"   WHERE p.ts >= r.start_utc AND p.ts <= COALESCE(r.end_utc, r.start_utc)"
                 f" ) AS has_track,"
                 f" (SELECT rv.youtube_url FROM race_videos rv"
-                f"   WHERE rv.race_id = r.id LIMIT 1) AS first_video_url,"
+                f"   WHERE rv.race_id = r.id ORDER BY rv.id LIMIT 1) AS first_video_url,"
+                f" (SELECT rv.video_id FROM race_videos rv"
+                f"   WHERE rv.race_id = r.id ORDER BY rv.id LIMIT 1) AS first_video_id,"
+                f" (SELECT COUNT(*) FROM race_videos rv"
+                f"   WHERE rv.race_id = r.id) AS video_count,"
                 f" (SELECT COUNT(*) > 0 FROM transcripts t"
                 f"   JOIN audio_sessions a2 ON a2.id = t.audio_session_id"
                 f"   WHERE a2.race_id = r.id AND t.status = 'done'"
@@ -4880,6 +5325,7 @@ class Storage:
                 f" 1 AS has_audio, a.id AS audio_session_id,"
                 f" r.id AS parent_race_id, r.name AS parent_race_name,"
                 f" 0 AS has_track, NULL AS first_video_url,"
+                f" NULL AS first_video_id, 0 AS video_count,"
                 f" (SELECT COUNT(*) > 0 FROM transcripts t"
                 f"   WHERE t.audio_session_id = a.id AND t.status = 'done'"
                 f" ) AS has_transcript,"
@@ -4930,6 +5376,8 @@ class Storage:
                     "parent_race_name": row["parent_race_name"],
                     "has_track": bool(row["has_track"]),
                     "first_video_url": row["first_video_url"],
+                    "first_video_id": row["first_video_id"],
+                    "video_count": int(row["video_count"] or 0),
                     "has_transcript": bool(row["has_transcript"]),
                     "has_results": bool(row["has_results"]),
                     "has_crew": bool(row["has_crew"]),
@@ -7213,6 +7661,168 @@ class Storage:
     # Audit log (#93)
     # ------------------------------------------------------------------
 
+    # ------------------------------------------------------------------
+    # Coach grants (#848)
+    # ------------------------------------------------------------------
+
+    async def create_coach_grant(
+        self,
+        *,
+        kind: str,
+        label: str,
+        coach_email: str | None,
+        token_hash: str | None,
+        all_sessions: bool,
+        allow_video: bool,
+        landing_path: str | None,
+        starts_at: str,
+        expires_at: str,
+        created_by: int | None,
+        session_ids: list[int],
+    ) -> int:
+        """Insert a coach grant and its session list; return the new id."""
+        from datetime import UTC
+        from datetime import datetime as _datetime
+
+        if kind not in ("account", "link"):
+            raise ValueError(f"invalid grant kind: {kind!r}")
+        email = coach_email.lower().strip() if coach_email else None
+        now = _datetime.now(UTC).isoformat()
+        db = self._conn()
+        cur = await db.execute(
+            "INSERT INTO coach_grants (kind, label, coach_email, token_hash, all_sessions,"
+            " allow_video, landing_path, starts_at, expires_at, created_by, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                kind,
+                label,
+                email,
+                token_hash,
+                int(all_sessions),
+                int(allow_video),
+                landing_path,
+                starts_at,
+                expires_at,
+                created_by,
+                now,
+            ),
+        )
+        assert cur.lastrowid is not None
+        grant_id = cur.lastrowid
+        await db.executemany(
+            "INSERT OR IGNORE INTO coach_grant_sessions (grant_id, session_id) VALUES (?, ?)",
+            [(grant_id, sid) for sid in session_ids],
+        )
+        await db.commit()
+        return grant_id
+
+    async def _coach_grant_rows(self, where: str, params: tuple[Any, ...]) -> list[dict[str, Any]]:
+        db = self._conn()
+        cur = await db.execute(
+            "SELECT id, kind, label, coach_email, token_hash, all_sessions, allow_video,"
+            " landing_path, starts_at, expires_at, revoked_at, created_by, created_at"
+            f" FROM coach_grants {where} ORDER BY id DESC",
+            params,
+        )
+        grants = [dict(r) for r in await cur.fetchall()]
+        if not grants:
+            return []
+        ids = [g["id"] for g in grants]
+        placeholders = ",".join("?" * len(ids))
+        scur = await db.execute(
+            "SELECT grant_id, session_id FROM coach_grant_sessions"
+            f" WHERE grant_id IN ({placeholders}) ORDER BY session_id",
+            ids,
+        )
+        by_grant: dict[int, list[int]] = {}
+        for r in await scur.fetchall():
+            by_grant.setdefault(r["grant_id"], []).append(r["session_id"])
+        for g in grants:
+            g["session_ids"] = by_grant.get(g["id"], [])
+        return grants
+
+    async def get_coach_grant(self, grant_id: int) -> dict[str, Any] | None:
+        rows = await self._coach_grant_rows("WHERE id = ?", (grant_id,))
+        return rows[0] if rows else None
+
+    async def list_coach_grants(self) -> list[dict[str, Any]]:
+        """All grants, newest first, each with its ``session_ids``."""
+        return await self._coach_grant_rows("", ())
+
+    async def get_coach_grant_by_token_hash(self, token_hash: str) -> dict[str, Any] | None:
+        """The link grant whose token hashes to *token_hash* (#849), any state."""
+        rows = await self._coach_grant_rows("WHERE kind = 'link' AND token_hash = ?", (token_hash,))
+        return rows[0] if rows else None
+
+    async def list_coach_grants_for_email(self, email: str) -> list[dict[str, Any]]:
+        """Account grants for a coach email (any state)."""
+        return await self._coach_grant_rows(
+            "WHERE kind = 'account' AND coach_email = ?", (email.lower().strip(),)
+        )
+
+    async def update_coach_grant(
+        self,
+        grant_id: int,
+        *,
+        label: str,
+        all_sessions: bool,
+        allow_video: bool,
+        expires_at: str,
+        session_ids: list[int],
+    ) -> None:
+        """Replace a grant's editable fields and its session list."""
+        db = self._conn()
+        await db.execute(
+            "UPDATE coach_grants SET label = ?, all_sessions = ?, allow_video = ?,"
+            " expires_at = ? WHERE id = ?",
+            (label, int(all_sessions), int(allow_video), expires_at, grant_id),
+        )
+        await db.execute("DELETE FROM coach_grant_sessions WHERE grant_id = ?", (grant_id,))
+        await db.executemany(
+            "INSERT OR IGNORE INTO coach_grant_sessions (grant_id, session_id) VALUES (?, ?)",
+            [(grant_id, sid) for sid in session_ids],
+        )
+        await db.commit()
+
+    async def revoke_coach_grant(self, grant_id: int, revoked_at: str) -> None:
+        db = self._conn()
+        await db.execute(
+            "UPDATE coach_grants SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
+            (revoked_at, grant_id),
+        )
+        await db.commit()
+
+    async def list_peer_race_ids(self) -> set[int]:
+        """Ids of races that belong to other co-op boats (stored via federation)."""
+        cur = await self._conn().execute("SELECT id FROM races WHERE peer_fingerprint IS NOT NULL")
+        return {int(r["id"]) for r in await cur.fetchall()}
+
+    async def list_races_for_coach(self, session_ids: list[int] | None) -> list[dict[str, Any]]:
+        """Minimal race rows for the coach landing page, newest first.
+
+        ``None`` means every race (an all-sessions grant). Only coach-safe
+        columns are selected.
+        """
+        db = self._conn()
+        # Same recorded-session filter as the history list: imported scoring
+        # rows (clubspot / styc) carry no telemetry.
+        base = (
+            "SELECT id, name, event, race_num, date, start_utc, end_utc, session_type, slug"
+            " FROM races WHERE (source IS NULL OR source IN ('live', 'synthesized'))"
+            " AND peer_fingerprint IS NULL"
+        )
+        if session_ids is None:
+            cur = await db.execute(f"{base} ORDER BY start_utc DESC")
+        else:
+            if not session_ids:
+                return []
+            placeholders = ",".join("?" * len(session_ids))
+            cur = await db.execute(
+                f"{base} AND id IN ({placeholders}) ORDER BY start_utc DESC",
+                session_ids,
+            )
+        return [dict(r) for r in await cur.fetchall()]
+
     async def log_action(
         self,
         action: str,
@@ -9007,6 +9617,15 @@ class Storage:
                     f"DELETE FROM {table} WHERE ts >= ? AND ts <= ?",  # noqa: S608
                     (s, e),
                 )
+
+        # Rows tagged with this race_id can sit just outside the window (GPS-
+        # disciplined timestamps on records queued as the race opened). Their
+        # race_id FK has no CASCADE, so leaving them blocks the delete below.
+        for table in ("headings", "speeds", "depths", "positions", "cogsog", "winds"):
+            await db.execute(
+                f"DELETE FROM {table} WHERE race_id = ?",  # noqa: S608
+                (session_id,),
+            )
 
         await db.execute("DELETE FROM races WHERE id = ?", (session_id,))
         await db.commit()
@@ -11666,14 +12285,24 @@ class Storage:
         ts = race_start_event["ts"]
         db = self._read_conn()
 
+        # Index-friendly ts bounds (#859). The ABS(strftime) test truncates to
+        # whole seconds, so matches fall in [floor(ts) - 5 s, floor(ts) + 6 s).
+        # Pad by a second each way so string comparison against stored ISO
+        # timestamps (with or without fractional seconds) is a strict superset;
+        # the ABS predicate below still decides exactly which rows qualify.
+        ts_floor = datetime.fromisoformat(ts).replace(microsecond=0)
+        ts_lo = (ts_floor - timedelta(seconds=6)).isoformat()
+        ts_hi = (ts_floor + timedelta(seconds=7)).isoformat()
+
         # Nearest SK sample within ±5 seconds of the race start.
         async def _nearest(table: str, columns: str) -> dict[str, Any] | None:
             cur = await db.execute(
                 f"SELECT {columns} FROM {table} "
-                "WHERE ABS(strftime('%s', ts) - strftime('%s', ?)) <= 5 "
+                "WHERE ts >= ? AND ts < ? "
+                "  AND ABS(strftime('%s', ts) - strftime('%s', ?)) <= 5 "
                 "ORDER BY ABS(strftime('%s', ts) - strftime('%s', ?)) ASC "
                 "LIMIT 1",
-                (ts, ts),
+                (ts_lo, ts_hi, ts, ts),
             )
             row = await cur.fetchone()
             return dict(row) if row is not None else None
@@ -11690,9 +12319,10 @@ class Storage:
         wind_cur = await db.execute(
             "SELECT ts, wind_speed_kts, wind_angle_deg, reference FROM winds "
             "WHERE reference IN (0, 4) "
+            "  AND ts >= ? AND ts < ? "
             "  AND ABS(strftime('%s', ts) - strftime('%s', ?)) <= 5 "
             "ORDER BY ABS(strftime('%s', ts) - strftime('%s', ?)) ASC LIMIT 1",
-            (ts, ts),
+            (ts_lo, ts_hi, ts, ts),
         )
         wind_row_raw = await wind_cur.fetchone()
         wind_row = dict(wind_row_raw) if wind_row_raw is not None else None
@@ -11840,6 +12470,81 @@ class Storage:
             s["matched_races"] = matches_by_session.get(int(s["id"]), [])
         return sessions
 
+    async def _sample_track(
+        self, table: str, id_col: str, id_val: int, *, target: int = 200
+    ) -> list[tuple[datetime, float, float]]:
+        """Time-ordered, evenly-downsampled ``(ts, lat, lon)`` track (~target points).
+
+        Used by the Vakaros import-skew cross-check (#794). ``table`` is one of
+        the position tables — ``positions`` (live) and ``vakaros_positions``
+        share the ts / latitude_deg / longitude_deg columns. ``table``/``id_col``
+        are internal constants, never user input.
+        """
+        db = self._read_conn()
+        cur = await db.execute(
+            f"SELECT COUNT(*) AS n FROM {table} WHERE {id_col} = ?",  # noqa: S608
+            (id_val,),
+        )
+        row = await cur.fetchone()
+        n = int(row["n"]) if row else 0
+        if n == 0:
+            return []
+        stride = max(1, n // target)
+        cur = await db.execute(
+            f"SELECT ts, latitude_deg, longitude_deg FROM "  # noqa: S608
+            f"(SELECT ts, latitude_deg, longitude_deg, "
+            f"ROW_NUMBER() OVER (ORDER BY ts) AS rn FROM {table} WHERE {id_col} = ?) "
+            f"WHERE rn % ? = 0",
+            (id_val, stride),
+        )
+        out: list[tuple[datetime, float, float]] = []
+        for r in await cur.fetchall():
+            ts = _parse_utc(r["ts"])
+            if ts is not None:
+                out.append((ts, r["latitude_deg"], r["longitude_deg"]))
+        return out
+
+    async def _flag_import_clock_skew(self, session_id: int, race_ids: list[int]) -> None:
+        """Cross-check linked recordings against the GPS-sourced Vakaros track (#794).
+
+        A Vakaros session carries GPS-authoritative time. If a freshly-linked
+        live recording's track is time-shifted relative to it, the recording's
+        clock was wrong (the race-201 incident). Logs a WARNING and, for
+        recordings whose time base was never GPS-tracked (``clock_flag IS
+        NULL``), sets ``unverified`` so the session page warns. Recordings that
+        already carry a real GPS-discipline flag are left as-is (that flag is
+        authoritative) but still logged.
+        """
+        if not race_ids:
+            return
+        from helmlog.clock_sync import IMPORT_SKEW_OK_S, estimate_track_offset_s
+
+        vak_track = await self._sample_track("vakaros_positions", "session_id", session_id)
+        if len(vak_track) < 5:
+            return
+        db = self._conn()
+        changed = False
+        for rid in race_ids:
+            race_track = await self._sample_track("positions", "race_id", rid)
+            offset = estimate_track_offset_s(race_track, vak_track)
+            if offset is None or abs(offset) <= IMPORT_SKEW_OK_S:
+                continue
+            logger.warning(
+                "Race {} clock skew vs Vakaros session {}: {:+.0f}s track offset "
+                "— recording clock likely wrong (#794)",
+                rid,
+                session_id,
+                offset,
+            )
+            cur = await db.execute("SELECT clock_flag FROM races WHERE id = ?", (rid,))
+            row = await cur.fetchone()
+            if row is not None and row["clock_flag"] is None:
+                await db.execute("UPDATE races SET clock_flag = 'unverified' WHERE id = ?", (rid,))
+                await self._invalidate_race_cache(rid)
+                changed = True
+        if changed:
+            await db.commit()
+
     async def match_vakaros_session(self, session_id: int) -> list[int]:
         """Link a Vakaros session to *all* overlapping races.
 
@@ -11910,6 +12615,7 @@ class Storage:
             linked.append(int(cand["id"]))
 
         await db.commit()
+        await self._flag_import_clock_skew(session_id, linked)
         return linked
 
     async def rematch_all_vakaros_sessions(self) -> dict[int, list[int]]:
