@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -24,6 +24,7 @@ from helmlog.polar import (
     _detect_finish_from_track,
     _distance_m,
     _grade_from_pct,
+    _grade_segments_sync,
     _twa_bin,
     _tws_bin,
     build_polar_baseline,
@@ -816,7 +817,6 @@ async def test_grade_runs_in_worker_thread(
     """#603: the CPU-bound grading must be dispatched via asyncio.to_thread so
     the event loop stays responsive while a long session is being graded."""
     import asyncio as _asyncio
-    from typing import Any
 
     import helmlog.polar as polar_mod
 
@@ -872,6 +872,79 @@ async def test_grade_does_not_block_event_loop(storage: Storage) -> None:
     # If the grader held the loop, ticks would be 0-ish. With to_thread the
     # ticker runs freely while the thread computes.
     assert ticks > 10
+
+
+# ---------------------------------------------------------------------------
+# Grading cost: linear in record count, not segments × records — #876
+# ---------------------------------------------------------------------------
+
+
+class _CountingRow(dict[str, Any]):
+    """Row that counts how often its timestamp is read."""
+
+    ts_reads = 0
+
+    def __getitem__(self, key: str) -> Any:  # noqa: ANN401
+        if key == "ts":
+            type(self).ts_reads += 1
+        return super().__getitem__(key)
+
+
+_GRADE_T0 = datetime(2024, 6, 15, 12, 0, 0, tzinfo=UTC)
+
+
+def _fix(offset_s: float, lat: float) -> dict[str, Any]:
+    ts = (_GRADE_T0 + timedelta(seconds=offset_s)).isoformat()
+    return {"ts": ts, "latitude_deg": lat, "longitude_deg": -lat}
+
+
+def _segment_lats(positions: list[dict[str, Any]], duration_s: int) -> list[float | None]:
+    segs, _ = _grade_segments_sync(
+        _GRADE_T0, _GRADE_T0 + timedelta(seconds=duration_s), 10, [], [], [], positions, {}
+    )
+    return [seg.lat for seg in segs]
+
+
+def test_grading_reads_each_position_timestamp_once() -> None:
+    """A fix must not be rescanned for every segment (#876)."""
+
+    class Row(_CountingRow):
+        ts_reads = 0
+
+    rows: list[dict[str, Any]] = [Row(_fix(i, 37.0 + i * 1e-5)) for i in range(600)]
+    lats = _segment_lats(rows, 600)
+
+    assert len(lats) == 60
+    assert all(lat is not None for lat in lats)
+    assert Row.ts_reads == len(rows)
+
+
+def test_grading_position_edge_cases() -> None:
+    """Interpolation, exact hits, duplicate timestamps and the ±2s fallback."""
+    # Segment midpoints are at t=5, 15, 25, ...
+    assert _segment_lats([_fix(0, 10.0), _fix(10, 20.0)], 10) == [pytest.approx(15.0)]
+    # A fix exactly on the midpoint wins over its neighbours.
+    assert _segment_lats([_fix(0, 10.0), _fix(5, 30.0), _fix(10, 20.0)], 10) == [30.0]
+    # Duplicate timestamps on the midpoint: the last one is the left bracket.
+    assert _segment_lats([_fix(5, 1.0), _fix(5, 2.0), _fix(10, 9.0)], 10) == [2.0]
+    # No right bracket: nearest fix within 2 s, else nothing.
+    assert _segment_lats([_fix(3, 7.0)], 20) == [7.0, None]
+    # No left bracket.
+    assert _segment_lats([_fix(7, 8.0)], 10) == [8.0]
+    assert _segment_lats([_fix(7.5, 8.0)], 10) == [None]
+    assert _segment_lats([], 10) == [None]
+
+
+def test_grading_segment_windows_are_half_open() -> None:
+    """A sample on a segment boundary belongs to the later segment only."""
+    speeds = [
+        {"ts": (_GRADE_T0 + timedelta(seconds=s)).isoformat(), "speed_kts": v}
+        for s, v in ((0, 4.0), (9.999, 6.0), (10, 8.0), (20, 99.0))
+    ]
+    segs, _ = _grade_segments_sync(
+        _GRADE_T0, _GRADE_T0 + timedelta(seconds=20), 10, speeds, [], [], [], {}
+    )
+    assert [seg.bsp_kts for seg in segs] == [5.0, 8.0]
 
 
 # ---------------------------------------------------------------------------
