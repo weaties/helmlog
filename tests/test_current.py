@@ -297,9 +297,7 @@ class TestSpeedCorrection:
         assert sd_raw is not None
         assert sd_raw[1] == pytest.approx(0.45, abs=1e-9)
         # base=1.09 scales 5.45 → 5.0, matching ground → current collapses.
-        sd_corr = compute_set_drift(
-            sog=5.0, cog=0.0, stw=5.45, hdg=0.0, speed_cal_base=1.09
-        )
+        sd_corr = compute_set_drift(sog=5.0, cog=0.0, stw=5.45, hdg=0.0, speed_cal_base=1.09)
         assert sd_corr is not None
         assert sd_corr[1] == pytest.approx(0.0, abs=1e-3)
 

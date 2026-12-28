@@ -160,8 +160,7 @@ async def _make_session(
         await storage.write(WindRecord(PGN_WIND_DATA, 5, ts, tws, twa, 0))
         if heel is not None:
             await db.execute(
-                "INSERT INTO attitudes (ts, source_addr, heel_deg, trim_deg)"
-                " VALUES (?, ?, ?, 0.0)",
+                "INSERT INTO attitudes (ts, source_addr, heel_deg, trim_deg) VALUES (?, ?, ?, 0.0)",
                 (ts.isoformat(), 5, heel),
             )
     await db.commit()
@@ -651,8 +650,7 @@ async def _seed_session(
             )
         if heel is not None:
             await db.execute(
-                "INSERT INTO attitudes (ts, source_addr, heel_deg, trim_deg)"
-                " VALUES (?, ?, ?, 0.0)",
+                "INSERT INTO attitudes (ts, source_addr, heel_deg, trim_deg) VALUES (?, ?, ?, 0.0)",
                 (ts.isoformat(), 5, heel),
             )
     await db.commit()
@@ -1242,9 +1240,7 @@ class TestPolarStwCorrection:
         # coefficients so target stays 6.0, then set coeffs and grade.
         await _build_baseline_at(storage, bsp=6.0, tws=10.0, twa=45.0)
         await _set_speed_cal(storage, base=1.0, slope=0.01)
-        sid = await _seed_session(
-            storage, duration_s=30, bsp=6.6, tws=10.0, twa=45.0, heel=10.0
-        )
+        sid = await _seed_session(storage, duration_s=30, bsp=6.6, tws=10.0, twa=45.0, heel=10.0)
         segs = await grade_session_segments(storage, sid, segment_seconds=10)
         graded = [s for s in segs if s.bsp_kts is not None]
         assert graded
