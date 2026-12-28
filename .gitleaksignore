@@ -1,0 +1,2 @@
+# False positive: "claude-api-480p" is a reader label, not a key.
+scripts/analysis/video/facts.py:generic-api-key:228
