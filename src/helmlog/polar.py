@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import math
 import os
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
@@ -723,43 +724,44 @@ def _mean(values: list[float]) -> float | None:
     return sum(values) / len(values) if values else None
 
 
+def _index_by_time(
+    records: list[dict[str, Any]],
+) -> tuple[list[datetime], list[dict[str, Any]]]:
+    """Return *(times, records)* in time order, parsing each timestamp once.
+
+    Lets the grading loop find a segment's records with ``bisect`` instead of
+    rescanning the whole session per segment (#876).
+    """
+    pairs = [(datetime.fromisoformat(str(r["ts"])).replace(tzinfo=UTC), r) for r in records]
+    pairs.sort(key=lambda p: p[0])
+    return [ts for ts, _ in pairs], [r for _, r in pairs]
+
+
 def _interp_position(
-    positions: list[dict[str, Any]], t_mid: datetime
+    times: list[datetime], positions: list[dict[str, Any]], t_mid: datetime
 ) -> tuple[float | None, float | None]:
-    """Return interpolated (lat, lon) at *t_mid*, or nearest fix within ±2s."""
+    """Return interpolated (lat, lon) at *t_mid*, or nearest fix within ±2s.
+
+    *times* and *positions* are parallel and time-ordered (``_index_by_time``).
+    """
     if not positions:
         return None, None
-    # Find bracketing fixes
-    before: dict[str, Any] | None = None
-    after: dict[str, Any] | None = None
-    for p in positions:
-        ts = datetime.fromisoformat(str(p["ts"])).replace(tzinfo=UTC)
-        if ts <= t_mid:
-            before = {**p, "_dt": ts}
-        else:
-            after = {**p, "_dt": ts}
-            break
-    if before is not None and after is not None:
-        span = (after["_dt"] - before["_dt"]).total_seconds()
-        if span <= 0:
-            return float(before["latitude_deg"]), float(before["longitude_deg"])
-        f = (t_mid - before["_dt"]).total_seconds() / span
-        lat = float(before["latitude_deg"]) + f * (
-            float(after["latitude_deg"]) - float(before["latitude_deg"])
-        )
-        lon = float(before["longitude_deg"]) + f * (
-            float(after["longitude_deg"]) - float(before["longitude_deg"])
-        )
+    right = bisect_right(times, t_mid)
+    if 0 < right < len(times):
+        before, after = positions[right - 1], positions[right]
+        t_before = times[right - 1]
+        # after > t_mid >= before, so the span is always positive.
+        f = (t_mid - t_before).total_seconds() / (times[right] - t_before).total_seconds()
+        lat0, lon0 = float(before["latitude_deg"]), float(before["longitude_deg"])
+        lat = lat0 + f * (float(after["latitude_deg"]) - lat0)
+        lon = lon0 + f * (float(after["longitude_deg"]) - lon0)
         return lat, lon
-    # Fall back to nearest fix within ±2s
-    candidates = [
-        (abs((datetime.fromisoformat(str(p["ts"])).replace(tzinfo=UTC) - t_mid).total_seconds()), p)
-        for p in positions
-    ]
-    candidates.sort(key=lambda x: x[0])
-    nearest_dt, nearest = candidates[0]
-    if nearest_dt <= 2.0:
-        return float(nearest["latitude_deg"]), float(nearest["longitude_deg"])
+    # Every fix is on one side of t_mid: take the nearest end if within ±2s.
+    # bisect_left picks the first of any fixes sharing the final timestamp.
+    nearest = 0 if right == 0 else bisect_left(times, times[-1])
+    if abs((times[nearest] - t_mid).total_seconds()) <= 2.0:
+        fix = positions[nearest]
+        return float(fix["latitude_deg"]), float(fix["longitude_deg"])
     return None, None
 
 
@@ -786,18 +788,19 @@ def _grade_segments_sync(
     keeping the graded BSP self-consistent with the corrected baseline.
     """
     cal = cal or SpeedCal()
-
-    def _ts_of(rec: dict[str, Any]) -> datetime:
-        return datetime.fromisoformat(str(rec["ts"])).replace(tzinfo=UTC)
-
     heel_by_s = _heel_by_second(attitudes or [])
-    speeds_dt = [(_ts_of(r), r) for r in speeds]
-    winds_dt = [
-        (_ts_of(r), r)
-        for r in winds
-        if int(r.get("reference", -1)) in (_WIND_REF_BOAT, _WIND_REF_NORTH)
-    ]
-    hdg_dt = [(_ts_of(r), r) for r in headings]
+    spd_ts, spd_rows = _index_by_time(speeds)
+    wind_ts, wind_rows = _index_by_time(
+        [r for r in winds if int(r.get("reference", -1)) in (_WIND_REF_BOAT, _WIND_REF_NORTH)]
+    )
+    hdg_ts, hdg_rows = _index_by_time(headings)
+    pos_ts, pos_rows = _index_by_time(positions)
+
+    def _window(
+        times: list[datetime], rows: list[dict[str, Any]], lo: datetime, hi: datetime
+    ) -> list[dict[str, Any]]:
+        """Rows with lo <= ts < hi."""
+        return rows[bisect_left(times, lo) : bisect_left(times, hi)]
 
     segments: list[GradedSegment] = []
     grade_hist: dict[str, int] = defaultdict(int)
@@ -808,14 +811,14 @@ def _grade_segments_sync(
         seg_end = min(end, seg_start + timedelta(seconds=width))
         t_mid = seg_start + (seg_end - seg_start) / 2
 
-        wind_in = [(ts, r) for ts, r in winds_dt if seg_start <= ts < seg_end]
-        hdg_in = [float(r["heading_deg"]) for ts, r in hdg_dt if seg_start <= ts < seg_end]
-        tws = _mean([float(r["wind_speed_kts"]) for _, r in wind_in])
+        wind_in = _window(wind_ts, wind_rows, seg_start, seg_end)
+        hdg_in = [float(r["heading_deg"]) for r in _window(hdg_ts, hdg_rows, seg_start, seg_end)]
+        tws = _mean([float(r["wind_speed_kts"]) for r in wind_in])
 
         twa: float | None = None
         if wind_in:
-            wind_angle_mean = sum(float(r["wind_angle_deg"]) for _, r in wind_in) / len(wind_in)
-            ref = int(wind_in[0][1].get("reference", -1))
+            wind_angle_mean = sum(float(r["wind_angle_deg"]) for r in wind_in) / len(wind_in)
+            ref = int(wind_in[0].get("reference", -1))
             heading_mean = _mean(hdg_in) if ref == _WIND_REF_NORTH else None
             twa = _compute_twa(wind_angle_mean, ref, heading_mean)
         seg_pos = _point_of_sail(twa) if twa is not None else None
@@ -825,9 +828,8 @@ def _grade_segments_sync(
         # consistently with the baseline (#810).
         spd_in = [
             c
-            for ts, r in speeds_dt
-            if seg_start <= ts < seg_end
-            and (
+            for r in _window(spd_ts, spd_rows, seg_start, seg_end)
+            if (
                 c := resolve_stw(
                     float(r["speed_kts"]),
                     heel_by_s.get(str(r["ts"])[:19]),
@@ -839,7 +841,7 @@ def _grade_segments_sync(
             is not None
         ]
 
-        lat, lon = _interp_position(positions, t_mid) if positions else (None, None)
+        lat, lon = _interp_position(pos_ts, pos_rows, t_mid)
 
         bsp = _mean(spd_in)
 
