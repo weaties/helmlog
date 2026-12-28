@@ -18,7 +18,7 @@ the steps to get there.
 
 ## Severity thresholds (use these exact labels, not synonyms)
 
-The 200-line module convention from CLAUDE.md applies. Classify hotspots:
+The 200-line module convention from AGENTS.md applies. Classify hotspots:
 
 | Severity | Lines | Stance |
 |---|---|---|
@@ -35,7 +35,8 @@ just apply it.
 
 ## Output: full snapshot
 
-Target 80–150 lines. Structure:
+Keep it scannable: a reader should find any module's row and the top
+hotspots without wading through detail. Structure:
 
 ```
 ## Module Map
@@ -51,12 +52,12 @@ Target 80–150 lines. Structure:
  tier hotspots called out as more urgent>
 
 ## Recommendations
-<2–5 bullets, most actionable observations>
+<the most actionable observations>
 ```
 
 ## Output: delta briefing
 
-Target 30–80 lines. Show only what changed; do not produce a full snapshot.
+Show only what changed; do not produce a full snapshot.
 
 ```
 ## Changes Since <ref> (<date>)
@@ -73,7 +74,7 @@ Target 30–80 lines. Show only what changed; do not produce a full snapshot.
 <which connections were added/removed/altered>
 
 ## Recommendations
-<2–5 bullets>
+<the most actionable observations>
 ```
 
 ## Out of scope
