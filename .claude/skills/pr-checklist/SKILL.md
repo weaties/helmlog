@@ -6,8 +6,8 @@ description: Run pre-PR verification checks before creating a pull request. TRIG
 # /pr-checklist — Pre-PR verification
 
 The lint / format / type / test commands and the worktree-and-feature-branch
-rule are already in CLAUDE.md. This skill encodes only the pre-PR steps
-that are NOT obvious from CLAUDE.md alone — tier resolution rules with
+rule are already in AGENTS.md. This skill encodes only the pre-PR steps
+that are NOT obvious from AGENTS.md alone — tier resolution rules with
 their special cases, the documentation-update map, and the per-tier
 checklist matrix.
 
@@ -41,7 +41,7 @@ Report the resolved tier — e.g., "This PR touches `auth.py` → **Critical**."
 - **New / unclassified module.** Any changed `.py` not in the tier list
   defaults to **Standard**. Flag it: "Module `X` is not explicitly
   classified — defaults to Standard. Consider adding it to the Risk
-  Tiers table in CLAUDE.md."
+  Tiers table in AGENTS.md."
 
 ## Per-tier checks
 
@@ -59,20 +59,37 @@ Report the resolved tier — e.g., "This PR touches `auth.py` → **Critical**."
 For Critical-tier without an existing approved `/spec` comment on the
 issue, **stop and flag** — the spec must be approved before merge.
 
+## Skill edits: no regressions
+
+If the diff changes `.claude/skills/<X>/SKILL.md` and
+`.claude/skills/<X>/evals/cases.yaml` exists:
+
+1. Run `/skill-eval <X> --bare`. It saves a result file under
+   `<X>/evals/results/` and compares it with the previous saved run.
+2. Commit that result file in this PR.
+3. Put the comparison (newly failing / newly passing / still failing) in the
+   PR body.
+4. **Any confirmed newly failing case → stop and flag.** Either fix the skill,
+   or explain in the PR body why the case is wrong and correct it there. If
+   no version passes, the current skill stays. A worse skill doesn't merge
+   just because the edit was intended as an improvement.
+
+If the skill has no eval cases, write "unevaluated skill edit" in the PR body.
+That makes it visible that the change was never measured.
+
 ## Documentation updates
 
 If the change involved any of these, update accordingly:
 
 | Change | Update |
 |---|---|
-| New module | Project structure tree in `CLAUDE.md` |
+| New module | Project structure tree in `AGENTS.md` |
 | New env vars | `.env.example` |
-| New CLI command | Common Commands in `CLAUDE.md` |
-| New stack tool | Stack & Tooling table in `CLAUDE.md` |
-| Schema migration | Schema version in `CLAUDE.md` Stack table |
+| New CLI command | Common Commands in `AGENTS.md` |
+| New stack tool | Stack & Tooling table in `AGENTS.md` |
 | Data handling change | Verify against `docs/data-licensing.md` |
 | New dependency | In `pyproject.toml` and installs via `uv sync` |
-| New module with risk implications | Risk Tiers table in `CLAUDE.md` |
+| New module with risk implications | Risk Tiers table in `AGENTS.md` |
 
 ## Complexity check
 
@@ -91,9 +108,10 @@ excuses and their rebuttals:
 |---|---|
 | "The `storage.py` change is tiny, skip the spec." | Tier is set by file + migration content, not diff size. If migrations changed, it's Critical and needs an approved `/spec` before merge. |
 | "Unit tests pass — integration tests are overkill." | For federation/peer/auth/PII changes, integration tests are Required regardless of unit coverage. Run them. |
-| "This Pi hotfix is urgent, just commit to main." | Never. Branch + PR + merge — even for hotfixes (CLAUDE.md). Urgency is not an exception. |
+| "This Pi hotfix is urgent, just commit to main." | Never. Branch + PR + merge — even for hotfixes (AGENTS.md). Urgency is not an exception. |
 | "Module isn't in the tier table, so it's low-risk." | Unclassified `.py` defaults to **Standard**, not Low — and you must flag it for classification. |
-| "Docs are out of scope for this PR." | If you added a module / env var / CLI command / migration / dep, the documentation-update map below is part of the PR. |
+| "It's only a wording tweak to a skill — skip the evals." | The wording is the skill. If it has `evals/cases.yaml`, run `/skill-eval <X> --bare` and commit the result. |
+| "Docs are out of scope for this PR." | If you added a module / env var / CLI command / migration / dep, the documentation-update map above is part of the PR. |
 
 ## Final steps
 
