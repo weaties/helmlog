@@ -318,15 +318,11 @@ class HardwareCameraController:
         return await load_cameras_from_storage(storage)
 
     async def statuses(self, cams: list[Camera]) -> list[CameraStatus]:
-        results = await asyncio.gather(
-            *(get_status(cam) for cam in cams), return_exceptions=True
-        )
+        results = await asyncio.gather(*(get_status(cam) for cam in cams), return_exceptions=True)
         out: list[CameraStatus] = []
         for cam, st in zip(cams, results, strict=True):
             if isinstance(st, BaseException):
-                out.append(
-                    CameraStatus(name=cam.name, ip=cam.ip, recording=False, error=str(st))
-                )
+                out.append(CameraStatus(name=cam.name, ip=cam.ip, recording=False, error=str(st)))
             else:
                 out.append(st)
         return out
