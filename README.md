@@ -3,9 +3,9 @@
 Auto-generated from a synthetic, PII-free demo DB by
 `.github/workflows/screenshots.yml`. Do not edit by hand.
 
-- Build: `8e1176b5b37b5997666a14b08a6a60a2b399e210`
+- Build: `224eacf37575bfeff6b51348343759b812f6c84e`
 - Ref: `main`
-- Run: https://github.com/weaties/helmlog/actions/runs/52345179594
+- Run: https://github.com/weaties/helmlog/actions/runs/52591624842
 
 ## admin-settings
 
