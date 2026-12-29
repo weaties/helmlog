@@ -54,6 +54,7 @@ async def _weather_loop(storage: object, fetcher: object) -> None:
     Best-effort — logs a warning and continues if the fetch fails or if no
     position data is available yet.
     """
+    from helmlog import influx
     from helmlog.external import ExternalFetcher
     from helmlog.storage import Storage
 
@@ -72,6 +73,7 @@ async def _weather_loop(storage: object, fetcher: object) -> None:
                 )
                 if reading is not None:
                     await storage.write_weather(reading)
+                    await asyncio.to_thread(influx.write_weather, [reading])
             else:
                 logger.debug("No position data yet; skipping weather fetch")
         except asyncio.CancelledError:
@@ -424,6 +426,8 @@ async def _run() -> None:
 
     from helmlog.deploy import DeployConfig
     from helmlog.external import external_data_should_fetch
+    from helmlog.govee import govee_loop
+    from helmlog.influx import write_cabin_climate
     from helmlog.monitor import monitor_loop
 
     metered = os.environ.get("METERED", "false").lower() == "true"
@@ -464,6 +468,7 @@ async def _run() -> None:
         aruco_task = asyncio.create_task(_aruco_poll_loop(storage))
         web_task = asyncio.create_task(_web_loop(storage, recorder, audio_config))
         monitor_task = asyncio.create_task(monitor_loop())
+        govee_task = asyncio.create_task(govee_loop(write_cabin_climate))
         # Eager re-enrichment of maneuver sessions whose cached payload is
         # behind the current ENRICH_CACHE_VERSION (#612 / #613). Runs once
         # at startup and exits; each subsequent version bump picks up
@@ -541,6 +546,7 @@ async def _run() -> None:
             tide_task.cancel()
             web_task.cancel()
             monitor_task.cancel()
+            govee_task.cancel()
             deploy_task.cancel()
             maneuver_backfill_task.cancel()
             pgn_audit_task.cancel()
@@ -550,6 +556,7 @@ async def _run() -> None:
                 tide_task,
                 web_task,
                 monitor_task,
+                govee_task,
                 deploy_task,
                 maneuver_backfill_task,
                 pgn_audit_task,

@@ -106,7 +106,14 @@ sudo dpkg-reconfigure -f noninteractive unattended-upgrades 2>/dev/null || true
 info "Daily unattended security updates enabled."
 
 step "Masking unused system services..."
-UNUSED_SERVICES=(cups cups-browsed rpcbind avahi-daemon bluetooth ModemManager)
+UNUSED_SERVICES=(cups cups-browsed rpcbind avahi-daemon ModemManager)
+# The cabin climate reader needs Bluetooth; mask it only when that is not in use.
+if grep -qE '^GOVEE_SENSORS=.+' "$(dirname "${BASH_SOURCE[0]}")/../.env" 2>/dev/null; then
+    sudo systemctl unmask bluetooth.service 2>/dev/null || true
+    sudo systemctl enable --now bluetooth.service 2>/dev/null || warn "Could not enable bluetooth.service"
+else
+    UNUSED_SERVICES+=(bluetooth)
+fi
 for svc in "${UNUSED_SERVICES[@]}"; do
     if systemctl list-unit-files "${svc}.service" 2>/dev/null | grep -qw "${svc}\.service"; then
         sudo systemctl disable "${svc}" 2>/dev/null || true

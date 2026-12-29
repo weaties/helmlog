@@ -44,6 +44,9 @@ class WeatherReading:
     wind_direction_deg: float  # 10 m wind direction (degrees true, 0 = N)
     air_temp_c: float  # 2 m air temperature (°C)
     pressure_hpa: float  # surface pressure (hPa)
+    # Dashboard-only: written to InfluxDB, not to the SQLite weather table.
+    humidity_pct: float | None = None  # 2 m relative humidity (%)
+    precipitation_mm: float | None = None  # precipitation in the last interval (mm)
 
 
 # ---------------------------------------------------------------------------
@@ -53,6 +56,12 @@ class WeatherReading:
 _OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 _NOAA_STATIONS_URL = "https://api.tidesandcurrents.noaa.gov/mdapi/prod/webapi/stations.json"
 _NOAA_PREDICTIONS_URL = "https://api.tidesandcurrents.noaa.gov/api/prod/datagetter"
+
+
+def _opt_float(value: Any) -> float | None:  # noqa: ANN401
+    """Convert to float, passing None through."""
+    return None if value is None else float(value)
+
 
 # ---------------------------------------------------------------------------
 # Fetcher
@@ -378,6 +387,8 @@ class ExternalFetcher:
                             wind_direction_deg=float(cached["wind_direction_deg"]),
                             air_temp_c=float(cached["air_temp_c"]),
                             pressure_hpa=float(cached["pressure_hpa"]),
+                            humidity_pct=_opt_float(cached.get("humidity_pct")),
+                            precipitation_mm=_opt_float(cached.get("precipitation_mm")),
                         )
                 except (KeyError, ValueError, TypeError) as exc:
                     logger.warning("Weather cache decode failed, refetching: {}", exc)
@@ -385,7 +396,10 @@ class ExternalFetcher:
         params: dict[str, Any] = {
             "latitude": lat,
             "longitude": lon,
-            "current": "wind_speed_10m,wind_direction_10m,temperature_2m,surface_pressure",
+            "current": (
+                "wind_speed_10m,wind_direction_10m,temperature_2m,surface_pressure,"
+                "relative_humidity_2m,precipitation"
+            ),
             "wind_speed_unit": "kn",
             "timezone": "UTC",
         }
@@ -412,6 +426,8 @@ class ExternalFetcher:
                 wind_direction_deg=float(current["wind_direction_10m"]),
                 air_temp_c=float(current["temperature_2m"]),
                 pressure_hpa=float(current["surface_pressure"]),
+                humidity_pct=_opt_float(current.get("relative_humidity_2m")),
+                precipitation_mm=_opt_float(current.get("precipitation")),
             )
         except (KeyError, ValueError, TypeError) as exc:
             logger.warning("Weather response parse error: {}", exc)
