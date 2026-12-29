@@ -862,6 +862,19 @@ warning banner if:
 No configuration is needed. If InfluxDB is not configured, the metric write
 fails silently and only the web banner is active.
 
+### Cabin climate and weather dashboard
+
+The Grafana **Cabin & Weather** dashboard (`/grafana/d/cabin-weather`) shows
+current and historical cabin temperature and humidity from a Govee H5075
+Bluetooth sensor, next to the hourly Open-Meteo weather HelmLog already fetches.
+
+To enable the sensor, set `GOVEE_SENSORS=<MAC>=cabin` in `.env`, then:
+
+```bash
+sudo systemctl unmask bluetooth && sudo systemctl enable --now bluetooth
+sudo systemctl restart helmlog
+```
+
 ---
 
 ## Documentation
@@ -1117,7 +1130,7 @@ configures:
 13. `helmlog.service` — starts logger as `helmlog` after Signal K is up
 14. Signal K bcrypt admin password (saved to `~/.signalk-admin-pass.txt`)
 15. Automatic security updates (`unattended-upgrades`)
-16. Unused services masked (cups, avahi-daemon, bluetooth, etc.)
+16. Unused services masked (cups, avahi-daemon, etc.; bluetooth too unless `GOVEE_SENSORS` is set)
 17. SSH hardened (X11Forwarding disabled; `~/.ssh` permissions tightened)
 18. Scoped NOPASSWD sudo replacing the Pi OS blanket `NOPASSWD:ALL`
 

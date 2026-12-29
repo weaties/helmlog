@@ -26,7 +26,11 @@ from typing import TYPE_CHECKING, Any
 from loguru import logger
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from helmlog.external import WeatherReading
     from helmlog.gaigps import GaiaTrack
+    from helmlog.govee import CabinClimateReading
 
 
 def _client() -> tuple[Any, Any] | tuple[None, None]:
@@ -86,6 +90,65 @@ def write_note(
     finally:
         if client:
             client.close()
+
+
+def _write_best_effort(record: Any, what: str) -> None:  # noqa: ANN401
+    """Write a point or list of points, logging instead of raising on failure."""
+    client, write_api = _client()
+    if write_api is None:
+        return
+    bucket = os.environ.get("INFLUX_BUCKET", "signalk")
+    org = os.environ.get("INFLUX_ORG", "helmlog")
+    try:
+        write_api.write(bucket=bucket, org=org, record=record)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("InfluxDB {} write failed (non-fatal): {}", what, exc)
+    finally:
+        if client:
+            client.close()
+
+
+def write_cabin_climate(reading: CabinClimateReading) -> None:
+    """Write one cabin temperature/humidity reading as ``cabin_climate``."""
+    from influxdb_client import Point  # type: ignore[attr-defined]
+
+    point: Any = (
+        Point("cabin_climate")  # type: ignore[no-untyped-call]
+        .tag("sensor", reading.sensor)
+        .field("temp_c", reading.temp_c)
+        .field("humidity_pct", reading.humidity_pct)
+        .field("battery_pct", reading.battery_pct)
+        .field("rssi_dbm", reading.rssi_dbm)
+        .time(reading.timestamp)
+    )
+    _write_best_effort(point, "cabin climate")
+
+
+def write_weather(readings: Sequence[WeatherReading]) -> None:
+    """Mirror Open-Meteo readings to InfluxDB as ``weather`` for Grafana.
+
+    Rewriting a reading overwrites the same point, so backfills are idempotent.
+    Coordinates are left out; SQLite keeps them.
+    """
+    from influxdb_client import Point  # type: ignore[attr-defined]
+
+    points: list[Any] = []
+    for r in readings:
+        point: Any = (
+            Point("weather")  # type: ignore[no-untyped-call]
+            .tag("source", "open-meteo")
+            .field("wind_speed_kts", r.wind_speed_kts)
+            .field("wind_dir_deg", r.wind_direction_deg)
+            .field("air_temp_c", r.air_temp_c)
+            .field("pressure_hpa", r.pressure_hpa)
+            .time(r.timestamp)
+        )
+        if r.humidity_pct is not None:
+            point = point.field("humidity_pct", r.humidity_pct)
+        if r.precipitation_mm is not None:
+            point = point.field("precipitation_mm", r.precipitation_mm)
+        points.append(point)
+    _write_best_effort(points, "weather")
 
 
 def write_historical_track(

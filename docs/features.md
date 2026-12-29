@@ -69,6 +69,8 @@ tactician, or pit can hit without breaking flow.
   manual refresh.
 - **System health banner** — appears on the home page if disk usage
   exceeds 85 % or CPU temperature exceeds 75 °C (polled every 30 s).
+- **Cabin & Weather dashboard** — Grafana view of current and past cabin
+  temperature and humidity (Govee H5075) beside outside weather.
 
 ### Crew management
 
