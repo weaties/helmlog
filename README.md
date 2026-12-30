@@ -1220,6 +1220,11 @@ quick sanity check.
 All `sudo` commands in `deploy.sh` are in the scoped `/etc/sudoers.d/helmlog-allowed`
 file (configured by `setup.sh`), so no password prompt is needed during a normal deploy.
 
+Web and evergreen deploys also need permission to install dependencies.
+`setup.sh` grants it on new installs; on a Pi set up before #882, run
+`./scripts/setup-deploy-sync.sh` once. Without it, a deploy that changes
+dependencies is refused and the Pi stays on its current version.
+
 ### Evergreen (auto-deploy)
 
 Set `DEPLOY_MODE=evergreen` in `.env` to enable automatic deploys. The service
