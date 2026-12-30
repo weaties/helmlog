@@ -86,6 +86,37 @@ class TestPathConversions:
         assert rec.depth_m == pytest.approx(12.5)
         assert rec.offset_m is None
 
+    def test_depth_below_transducer(self) -> None:
+        """What Signal K sends when the sounder has no keel offset (#883)."""
+        records = process_delta(_delta("environment.depth.belowTransducer", 10.68), {})
+        assert len(records) == 1
+        rec = records[0]
+        assert isinstance(rec, DepthRecord)
+        assert rec.depth_m == pytest.approx(10.68)
+
+    def test_one_ping_gives_one_depth_row(self) -> None:
+        """Below-transducer wins whatever order the paths arrive in (#883)."""
+        keel = {"path": "environment.depth.belowKeel", "value": 9.0}
+        transducer = {"path": "environment.depth.belowTransducer", "value": 10.5}
+        surface = {"path": "environment.depth.belowSurface", "value": 11.0}
+        for values in ([keel, transducer, surface], [transducer, keel, surface]):
+            raw = json.dumps(
+                {"context": "vessels.self", "updates": [{"timestamp": _TS, "values": values}]}
+            )
+            depths = [r.depth_m for r in process_delta(raw, {}) if isinstance(r, DepthRecord)]
+            assert depths == [10.5]
+
+    def test_keel_depth_ignored_once_transducer_seen(self) -> None:
+        """Signal K may split one ping over two deltas (#883)."""
+        buf: dict[str, float] = {}
+        process_delta(_delta("environment.depth.belowTransducer", 10.5), buf)
+        assert process_delta(_delta("environment.depth.belowKeel", 9.0), buf) == []
+
+    def test_null_transducer_depth_keeps_keel_depth(self) -> None:
+        buf: dict[str, float] = {}
+        assert process_delta(_delta("environment.depth.belowTransducer", None), buf) == []
+        assert len(process_delta(_delta("environment.depth.belowKeel", 9.0), buf)) == 1
+
     def test_position_dict_passthrough(self) -> None:
         buf: dict[str, float] = {}
         pos = {"latitude": 41.79, "longitude": -71.87}

@@ -160,10 +160,16 @@ def _try_app_wind(buf: dict[str, float], ts: datetime) -> WindRecord | None:
 # Dispatch tables
 # ---------------------------------------------------------------------------
 
+# Signal K always reports depth below the transducer, and below the keel only
+# when the sounder has a keel offset (#883).
+_DEPTH_TRANSDUCER = "environment.depth.belowTransducer"
+_DEPTH_KEEL = "environment.depth.belowKeel"
+
 _SIMPLE: dict[str, Callable[[float, datetime], PGNRecord]] = {
     "navigation.headingTrue": _mk_heading,
     "navigation.speedThroughWater": _mk_speed,
-    "environment.depth.belowKeel": _mk_depth,
+    _DEPTH_TRANSDUCER: _mk_depth,
+    _DEPTH_KEEL: _mk_depth,  # fallback, see process_delta
     "environment.water.temperature": _mk_env,
     "steering.rudderAngle": _mk_rudder,
 }
@@ -283,6 +289,10 @@ def process_delta(
         update_source_addr = _source_addr_for(src_label)
 
         for entry in update.get("values", []):
+            if entry.get("path") == _DEPTH_TRANSDUCER and entry.get("value") is not None:
+                buf[_DEPTH_TRANSDUCER] = 1.0  # marker: this boat reports it
+
+        for entry in update.get("values", []):
             path: str = entry.get("path", "")
             value: Any = entry.get("value")
             if value is None:
@@ -336,6 +346,10 @@ def process_delta(
                     )
                 except (TypeError, ValueError) as exc:
                     logger.warning("SK: bad attitude value {!r}: {}", value, exc)
+                continue
+
+            # One ping must not become two rows with different zero points.
+            if path == _DEPTH_KEEL and _DEPTH_TRANSDUCER in buf:
                 continue
 
             if simple_fn := _SIMPLE.get(path):
