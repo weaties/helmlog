@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sqlite3
@@ -170,3 +171,64 @@ def test_mail_subject_shows_status(
     monkeypatch.setattr(sys, "argv", argv)
     assert mailer.main() == 0
     assert label in sent[0]
+
+
+def _influx_block() -> str:
+    """The shell that renames the staged InfluxDB files, taken from the script."""
+    text = (_SCRIPTS / "backup.sh").read_text()
+    return text.split("<<'NORMALISE' || rc=$?\n", 1)[1].split("\nNORMALISE\n", 1)[0]
+
+
+def _influx_stage(path: Path, stamp: str, current_week: str) -> Path:
+    path.mkdir(parents=True)
+    files = {"1.tar.gz": "old week", "2.tar.gz": current_week, "bolt.gz": "kv"}
+    for name, body in files.items():
+        (path / f"{stamp}.{name}").write_text(body)
+    shards = [{"id": i, "fileName": f"{stamp}.{i}.tar.gz"} for i in (1, 2)]
+    manifest = {"kv": {"fileName": f"{stamp}.bolt.gz"}, "files": shards}
+    (path / f"{stamp}.manifest").write_text(json.dumps(manifest))
+    subprocess.run(["bash", "-s", str(path)], input=_influx_block(), text=True, check=True)
+    return path
+
+
+def test_influx_files_get_fixed_names_the_manifest_agrees_with(tmp_path: Path) -> None:
+    stage = _influx_stage(tmp_path / "influx", "20261228T172517Z", "a")
+    names = {p.name for p in stage.iterdir()}
+    assert names == {"influx.1.tar.gz", "influx.2.tar.gz", "influx.bolt.gz", "influx.manifest"}
+    manifest = json.loads((stage / "influx.manifest").read_text())
+    listed = {manifest["kv"]["fileName"], *(f["fileName"] for f in manifest["files"])}
+    assert listed == names - {"influx.manifest"}
+
+
+def test_influx_rename_fails_without_a_manifest(tmp_path: Path) -> None:
+    """An incomplete backup must fail the step, not be shipped (#890)."""
+    result = subprocess.run(["bash", "-s", str(tmp_path)], input=_influx_block(), text=True)
+    assert result.returncode != 0
+
+
+def test_influx_rsync_reuses_last_good_copy(run_backup: _RunBackup, tmp_path: Path) -> None:
+    """The newest snapshot has no InfluxDB copy (failed night), so look past it."""
+    good = tmp_path / "snaps" / "20260101T000000Z" / "influxdb"
+    good.mkdir(parents=True)
+    (good / "influx.manifest").write_text("{}")
+    (tmp_path / "snaps" / "20260102T000000Z").mkdir()
+    (line,) = [c for c in run_backup().rsync if c.endswith("/influxdb/")]
+    assert f"--link-dest={good}" in line
+    assert "--checksum" in line
+    assert "--no-times" in line
+
+
+def test_unchanged_influx_weeks_are_not_copied_again(tmp_path: Path) -> None:
+    rsync = shutil.which("rsync")
+    if rsync is None:
+        pytest.skip("rsync not installed")
+    first = _influx_stage(tmp_path / "s1", "20260101T000000Z", "monday")
+    second = _influx_stage(tmp_path / "s2", "20260102T000000Z", "monday+tuesday")
+    one, two = tmp_path / "one", tmp_path / "two"
+    options = ["-a", "--no-times", "--checksum"]
+    subprocess.run([rsync, *options, f"{first}/", f"{one}/"], check=True)
+    subprocess.run([rsync, *options, f"--link-dest={one}", f"{second}/", f"{two}/"], check=True)
+    old, new = "influx.1.tar.gz", "influx.2.tar.gz"
+    assert (one / old).stat().st_ino == (two / old).stat().st_ino
+    assert (one / new).stat().st_ino != (two / new).stat().st_ino
+    assert (two / new).read_text() == "monday+tuesday"

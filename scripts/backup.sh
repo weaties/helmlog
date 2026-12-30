@@ -291,9 +291,13 @@ LINK_INFLUX=""
 LINK_GRAFANA=""
 if [ -n "$PREV" ]; then
   [ -d "$PREV/data" ]     && LINK_DATA="--link-dest=$PREV/data"
-  [ -d "$PREV/influxdb" ] && LINK_INFLUX="--link-dest=$PREV/influxdb"
   [ -d "$PREV/grafana" ]  && LINK_GRAFANA="--link-dest=$PREV/grafana"
 fi
+# InfluxDB: the newest snapshot that has a complete copy, not just the newest,
+# so one failed night doesn't mean sending the whole history again. (#890)
+# shellcheck disable=SC2012
+PREV_INFLUX=$(ls -1d "$BACKUP_DEST"/20*/influxdb/influx.manifest 2>/dev/null | tail -1 || true)
+[ -n "$PREV_INFLUX" ] && LINK_INFLUX="--link-dest=$(dirname "$PREV_INFLUX")"
 
 # --info=progress2 requires rsync 3.1+; macOS ships with BSD rsync 2.6.9.
 if rsync --info=progress2 --version >/dev/null 2>&1; then
@@ -515,9 +519,25 @@ influx_backup() {
     influx backup '$stage' \
     --host http://localhost:8086 \
     --token \$(cat $INFLUX_TOKEN_FILE)" || rc=$?
+  # influx puts a timestamp in every file name, which would make unchanged weeks
+  # look new every night. Use fixed names, in the manifest too, so that only
+  # changed files are sent and each snapshot still restores on its own. (#890)
   if [ "$rc" = 0 ]; then
+    $SSH "$PI" "bash -s '$stage'" <<'NORMALISE' || rc=$?
+set -eu
+cd "$1"
+set -- *.manifest
+[ "$#" = 1 ] && [ -f "$1" ]
+stamp="${1%.manifest}"
+for f in "$stamp".*; do mv "$f" "influx.${f#"$stamp".}"; done
+sed "s/\"$stamp\./\"influx./g" influx.manifest > manifest.tmp
+mv manifest.tmp influx.manifest
+NORMALISE
+  fi
+  if [ "$rc" = 0 ]; then
+    # Compare by checksum: file times are new every night even when nothing else is.
     # shellcheck disable=SC2086
-    rsync -e "$RSYNC_SSH" -az $RSYNC_PROGRESS $LINK_INFLUX \
+    rsync -e "$RSYNC_SSH" -az --no-times --checksum $RSYNC_PROGRESS $LINK_INFLUX \
       "$PI:$stage/" \
       "$SNAP/influxdb/" || rc=$?
   fi

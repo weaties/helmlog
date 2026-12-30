@@ -28,11 +28,16 @@ and how to restore from it if the card fails.
 | `~/helmlog/data/vakaros-inbox/` — pending race session uploads | `<snapshot>/data/vakaros-inbox/` |
 | `~/helmlog/data/exports/` — CSV / GPX / JSON exports | `<snapshot>/data/exports/` |
 | `~/helmlog/.env` | `<snapshot>/config/helmlog.env` |
-| InfluxDB (system health metrics) | `<snapshot>/influxdb/` |
+| InfluxDB (instrument history, cabin climate, system health) | `<snapshot>/influxdb/` |
 | Grafana (dashboards, datasources) | `<snapshot>/grafana/` |
 
 Snapshots land in `~/backups/helmlog/<timestamp>/`.
 The 10 most recent are kept; older ones are deleted automatically.
+
+Only changes are sent. Files that match the previous snapshot are hardlinked,
+so every snapshot is complete and restores on its own. For InfluxDB that means
+the current week's data plus any older week that was rewritten; the first
+backup after upgrading to this version sends the whole history once (#890).
 
 ### Snapshot integrity (#676)
 

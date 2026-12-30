@@ -188,8 +188,9 @@ if [ -d "$SNAP/influxdb" ]; then
   # stale (it has the original target token, but the InfluxDB instance now
   # holds the source's tokens). Try the target's local token first; if that
   # 401s, fall back to the snapshot's captured source token.
-  $SSH "$PI" "rm -rf /tmp/influx-restore && mkdir -p /tmp/influx-restore"
-  rsync -e "$RSYNC_SSH" -az "$SNAP/influxdb/" "$PI:/tmp/influx-restore/"
+  # On disk: /tmp is a 4 GB tmpfs on the Pi, too small for this. (#885)
+  $SSH "$PI" "rm -rf /var/tmp/influx-restore && mkdir -m 700 /var/tmp/influx-restore"
+  rsync -e "$RSYNC_SSH" -az "$SNAP/influxdb/" "$PI:/var/tmp/influx-restore/"
 
   # Stage candidate tokens on the target (avoid embedding secrets in ssh args).
   # The target token file is owned by $PI_OWNER_USER and may not be readable
@@ -205,7 +206,7 @@ if [ -d "$SNAP/influxdb" ]; then
   WORKING_TOKEN_FILE=""
   for candidate in /tmp/influx-token-target /tmp/influx-token-snap; do
     if $SSH "$PI" "test -s $candidate" 2>/dev/null; then
-      if $SSH "$PI" "influx restore /tmp/influx-restore \
+      if $SSH "$PI" "influx restore /var/tmp/influx-restore \
           --host http://localhost:8086 \
           --token \$(cat $candidate) \
           --full"; then
@@ -228,7 +229,7 @@ if [ -d "$SNAP/influxdb" ]; then
   else
     log "  WARNING: InfluxDB restore failed (no working token)"
   fi
-  $SSH "$PI" "sudo -n rm -rf /tmp/influx-restore /tmp/influx-token-target /tmp/influx-token-snap"
+  $SSH "$PI" "sudo -n rm -rf /var/tmp/influx-restore /tmp/influx-token-target /tmp/influx-token-snap"
 else
   log "  WARNING: $SNAP/influxdb missing; skipping"
 fi
