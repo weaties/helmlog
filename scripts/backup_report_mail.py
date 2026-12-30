@@ -7,7 +7,7 @@ then sends a single multipart/alternative email (plain-text markdown + a
 lightly-rendered HTML version so Gmail shows headings/bullets).
 
 Usage:
-    backup_report_mail.py --status ok|failed \
+    backup_report_mail.py --status ok|warning|failed \
         --report /tmp/helmlog-backup-report-<ts>.md \
         --creds ~/.config/helmlog-backup/smtp.env \
         --to you@example.com \
@@ -33,6 +33,13 @@ import ssl
 import sys
 from email.message import EmailMessage
 from pathlib import Path
+
+# --status → (subject label, status line)
+_STATUS_LABELS = {
+    "ok": ("OK", "SUCCESS"),
+    "warning": ("OK WITH WARNINGS", "SUCCESS, but something was skipped (see Warnings)"),
+    "failed": ("FAILED", "FAILURE"),
+}
 
 
 def _parse_env_file(path: Path) -> dict[str, str]:
@@ -183,7 +190,7 @@ def _send(creds: dict[str, str], msg: EmailMessage) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--status", choices=["ok", "failed"], required=True)
+    ap.add_argument("--status", choices=list(_STATUS_LABELS), required=True)
     ap.add_argument("--report", type=Path, required=True)
     ap.add_argument("--creds", type=Path, required=True)
     ap.add_argument("--to", required=True)
@@ -222,13 +229,11 @@ def main() -> int:
             md_body += "\n\n## Full stderr\n\n```\n" + stderr_text + "\n```\n"
 
     host_label = args.target or socket.gethostname()
-    if args.status == "ok":
-        subject = f"[helmlog backup OK] {host_label}"
-    else:
-        subject = f"[helmlog backup FAILED] {host_label}"
+    subject_label, preview = _STATUS_LABELS[args.status]
+    subject = f"[helmlog backup {subject_label}] {host_label}"
 
     # Prepend the status line so it's visible in mail previews
-    preview_line = f"Status: {'SUCCESS' if args.status == 'ok' else 'FAILURE'}"
+    preview_line = f"Status: {preview}"
     md_body = f"{preview_line}\n\n{md_body}"
 
     msg = _build_message(creds, args.to, subject, md_body)

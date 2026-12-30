@@ -80,7 +80,7 @@ step "Installing system prerequisites..."
 sudo apt-get update -qq
 sudo apt-get install -y \
     git can-utils curl gnupg2 apt-transport-https \
-    ca-certificates lsb-release jq \
+    ca-certificates lsb-release jq sqlite3 \
     libportaudio2 libsndfile1 \
     unattended-upgrades apt-listchanges \
     tmux locales acl
