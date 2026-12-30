@@ -530,6 +530,27 @@ async def test_debrief_start_creates_audio(storage: Storage, tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
+async def test_debrief_start_without_microphone(storage: Storage, tmp_path: Path) -> None:
+    """No microphone is a 409, not a crash; the race still ends (#884)."""
+    recorder = _make_recorder(raises_on_start=True)
+    config = AudioConfig(device=None, sample_rate=48000, channels=1, output_dir=str(tmp_path))
+    app = create_app(storage, recorder=recorder, audio_config=config)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        await _set_event(client)
+        race_id = (await client.post("/api/races/start")).json()["id"]
+        debrief_resp = await client.post(f"/api/races/{race_id}/debrief/start")
+        state = (await client.get("/api/state")).json()
+
+    assert debrief_resp.status_code == 409
+    assert "microphone" in debrief_resp.json()["detail"].lower()
+    assert state["current_race"] is None
+    assert state["current_debrief"] is None
+
+
+@pytest.mark.asyncio
 async def test_debrief_stop_ends_audio(storage: Storage, tmp_path: Path) -> None:
     """POST /api/debrief/stop calls recorder.stop() and returns 204."""
     recorder = _make_recorder()
