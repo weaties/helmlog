@@ -608,7 +608,7 @@ async def api_start_debrief(
     if row is None:
         raise HTTPException(status_code=404, detail="Race not found")
 
-    from helmlog.audio import capture_start, capture_stop
+    from helmlog.audio import AudioDeviceNotFoundError, capture_start, capture_stop
 
     # Defensive: if the race is still in progress, auto-end it first
     if row["end_utc"] is None:
@@ -637,15 +637,21 @@ async def api_start_debrief(
     # device set has changed between race-end and debrief-start (#648 C5).
     prev_audio = await storage.get_race_primary_audio_session(race_id)
     prev_group_id = prev_audio["capture_group_id"] if prev_audio else None
-    ss.debrief_audio_session_id = await capture_start(
-        request.app.state.recorder,
-        request.app.state.audio_config,
-        storage,
-        name=debrief_name,
-        race_id=race_id,
-        session_type="debrief",
-        prev_capture_group_id=prev_group_id,
-    )
+    try:
+        ss.debrief_audio_session_id = await capture_start(
+            request.app.state.recorder,
+            request.app.state.audio_config,
+            storage,
+            name=debrief_name,
+            race_id=race_id,
+            session_type="debrief",
+            prev_capture_group_id=prev_group_id,
+        )
+    except AudioDeviceNotFoundError as exc:
+        logger.warning("Audio unavailable for debrief {}: {}", debrief_name, exc)
+        raise HTTPException(
+            status_code=409, detail="No microphone found. Connect one to record a debrief."
+        ) from exc
     ss.debrief_race_id = race_id
     ss.debrief_race_name = row["name"]
     ss.debrief_start_utc = now
