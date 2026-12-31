@@ -95,8 +95,8 @@ mark_failed() {
   fi
 }
 
-# Record a warning without flipping STATUS. Used for rsync partial-transfer
-# exit codes (23, 24) — the snapshot is usable but some files were skipped.
+# Record a warning without flipping STATUS: the snapshot is usable but something
+# is missing from it. The email subject says so (#796).
 mark_warning() {
   WARNINGS+=("$*")
 }
@@ -228,8 +228,10 @@ on_exit() {
   elif [ ! -f "$SMTP_CACHE" ]; then
     log "no SMTP cache at $SMTP_CACHE; cannot send report (first run must succeed once while Pi is reachable)"
   else
+    local mail_status="$STATUS"
+    [ "$STATUS" = "ok" ] && [ "${#WARNINGS[@]}" -gt 0 ] && mail_status="warning"
     if python3 "$MAIL_HELPER" \
-        --status "$STATUS" \
+        --status "$mail_status" \
         --report "$REPORT" \
         --creds "$SMTP_CACHE" \
         --to "$REPORT_TO" \
@@ -289,9 +291,13 @@ LINK_INFLUX=""
 LINK_GRAFANA=""
 if [ -n "$PREV" ]; then
   [ -d "$PREV/data" ]     && LINK_DATA="--link-dest=$PREV/data"
-  [ -d "$PREV/influxdb" ] && LINK_INFLUX="--link-dest=$PREV/influxdb"
   [ -d "$PREV/grafana" ]  && LINK_GRAFANA="--link-dest=$PREV/grafana"
 fi
+# InfluxDB: the newest snapshot that has a complete copy, not just the newest,
+# so one failed night doesn't mean sending the whole history again. (#890)
+# shellcheck disable=SC2012
+PREV_INFLUX=$(ls -1d "$BACKUP_DEST"/20*/influxdb/influx.manifest 2>/dev/null | tail -1 || true)
+[ -n "$PREV_INFLUX" ] && LINK_INFLUX="--link-dest=$(dirname "$PREV_INFLUX")"
 
 # --info=progress2 requires rsync 3.1+; macOS ships with BSD rsync 2.6.9.
 if rsync --info=progress2 --version >/dev/null 2>&1; then
@@ -341,8 +347,8 @@ run_step() {
 #   rc  23       → WARN (some files could not be transferred, e.g. permission
 #                  denied or the user can't traverse a directory). The
 #                  snapshot of every readable file is still valid.
-#   rc  24       → WARN (some files vanished between the file-list build and
-#                  the transfer — benign on a live system).
+#   rc  24       → OK, noted (some files vanished between the file-list build
+#                  and the transfer — normal while the boat is logging).
 #   any other rc → FAILED, mark_failed is called.
 #
 # This keeps the overall STATUS="ok" when rsync only complained about a few
@@ -367,7 +373,12 @@ run_rsync_step() {
       report_line "- **$name**: OK — $size, $count files, $(fmt_duration "$dur")"
       return 0
       ;;
-    23|24)
+    24)
+      log "  OK ($size, $count files, $(fmt_duration "$dur"); some files changed during the copy)"
+      report_line "- **$name**: OK — $size, $count files, $(fmt_duration "$dur") (some files changed during the copy)"
+      return 0
+      ;;
+    23)
       log "  WARN (rc=$rc partial transfer, $size, $count files, $(fmt_duration "$dur"))"
       report_line "- **$name**: WARN — partial transfer (rc=$rc), $size, $count files, $(fmt_duration "$dur")"
       mark_warning "$name: rsync rc=$rc (partial transfer — see stderr for skipped files)"
@@ -418,8 +429,13 @@ if $SSH "$PI" "mkdir -p '$PI_STAGE_DIR' && rm -f '$PI_STAGE'*; \
   DB_SNAP_OK=1
   log "  DB snapshot staged + verified at $PI_STAGE on $PI"
 else
-  log "  WARNING: sqlite3 .backup missing/failed/invalid; keeping rsync'd live-file copy"
-  mark_warning "consistent DB snapshot unavailable — snapshot holds the rsync'd live-file copy (verify it opens)"
+  if $SSH "$PI" "command -v sqlite3 >/dev/null" 2>/dev/null; then
+    why="sqlite3 .backup failed or gave an invalid copy"
+  else
+    why="sqlite3 is not installed on the Pi (sudo apt-get install sqlite3)"
+  fi
+  log "  WARNING: $why; keeping rsync'd live-file copy"
+  mark_warning "consistent DB snapshot unavailable: $why — snapshot holds the rsync'd live-file copy (verify it opens)"
   $SSH "$PI" "rm -f '$PI_STAGE'*" 2>/dev/null || true
 fi
 
@@ -497,14 +513,36 @@ influx_backup() {
     report_line "- **InfluxDB**: SKIPPED — no token file on Pi"
     return 0
   fi
-  $SSH "$PI" "influx backup /tmp/influx-backup \
+  # On disk, not /tmp: that is a 4 GB tmpfs, and this copy keeps growing. (#885)
+  local stage="$PI_STAGE_DIR/influx" rc=0
+  $SSH "$PI" "umask 077; mkdir -p '$PI_STAGE_DIR' && rm -rf '$stage' && \
+    influx backup '$stage' \
     --host http://localhost:8086 \
-    --token \$(cat $INFLUX_TOKEN_FILE)" || return $?
-  # shellcheck disable=SC2086
-  rsync -e "$RSYNC_SSH" -az $RSYNC_PROGRESS $LINK_INFLUX \
-    "$PI:/tmp/influx-backup/" \
-    "$SNAP/influxdb/" || return $?
-  $SSH "$PI" "rm -rf /tmp/influx-backup" || true
+    --token \$(cat $INFLUX_TOKEN_FILE)" || rc=$?
+  # influx puts a timestamp in every file name, which would make unchanged weeks
+  # look new every night. Use fixed names, in the manifest too, so that only
+  # changed files are sent and each snapshot still restores on its own. (#890)
+  if [ "$rc" = 0 ]; then
+    $SSH "$PI" "bash -s '$stage'" <<'NORMALISE' || rc=$?
+set -eu
+cd "$1"
+set -- *.manifest
+[ "$#" = 1 ] && [ -f "$1" ]
+stamp="${1%.manifest}"
+for f in "$stamp".*; do mv "$f" "influx.${f#"$stamp".}"; done
+sed "s/\"$stamp\./\"influx./g" influx.manifest > manifest.tmp
+mv manifest.tmp influx.manifest
+NORMALISE
+  fi
+  if [ "$rc" = 0 ]; then
+    # Compare by checksum: file times are new every night even when nothing else is.
+    # shellcheck disable=SC2086
+    rsync -e "$RSYNC_SSH" -az --no-times --checksum $RSYNC_PROGRESS $LINK_INFLUX \
+      "$PI:$stage/" \
+      "$SNAP/influxdb/" || rc=$?
+  fi
+  $SSH "$PI" "rm -rf '$stage'" || true
+  return "$rc"
 }
 if influx_backup; then
   size=$(human_size "$SNAP/influxdb")
@@ -536,12 +574,15 @@ else
   mark_failed "influx-token.txt rsync failed"
 fi
 
-# Signal K — exclude node_modules (huge, reinstallable via npm install)
+# Signal K — exclude node_modules (huge, reinstallable via npm install).
+# sudo because Signal K writes security.json and its key as 0600, and does so
+# again whenever they change, so a one-off chmod doesn't last.
 LINK_SK=""
 [ -n "$PREV" ] && [ -d "$PREV/signalk" ] && LINK_SK="--link-dest=$PREV/signalk"
 # shellcheck disable=SC2086
 run_rsync_step "Signal K config + data" "$SNAP/signalk" \
   rsync -e "$RSYNC_SSH" -az $RSYNC_PROGRESS $LINK_SK \
+    --rsync-path='sudo rsync' \
     --exclude='node_modules/' \
     --exclude='package-lock.json' \
     "$PI:$PI_SIGNALK_DIR/" \
@@ -620,5 +661,9 @@ else
   report_line "- **Rotation**: nothing to rotate, kept $KEEP_SNAPSHOTS"
 fi
 
-log "Backup complete — $SNAP ($(human_size "$SNAP"))"
+if [ "${#WARNINGS[@]}" -gt 0 ]; then
+  log "Backup complete with ${#WARNINGS[@]} warning(s) — $SNAP ($(human_size "$SNAP"))"
+else
+  log "Backup complete — $SNAP ($(human_size "$SNAP"))"
+fi
 exit 0
