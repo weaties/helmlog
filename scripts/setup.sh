@@ -1069,6 +1069,10 @@ else
     sudo rm "$SUDOERS_FILE"
 fi
 
+# Let web/evergreen deploys install dependencies as the repo owner (#882)
+"$PROJECT_DIR/scripts/setup-deploy-sync.sh" || \
+    warn "Deploys can't install dependencies yet — re-run scripts/setup-deploy-sync.sh"
+
 # Remove blanket NOPASSWD from Raspberry Pi OS default sudoers files.
 # The login user still has sudo — just needs to type the password for non-scoped commands.
 for SUDO_BLANKET in /etc/sudoers.d/010_pi-nopasswd /etc/sudoers.d/90-cloud-init-users; do

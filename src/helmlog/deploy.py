@@ -131,6 +131,23 @@ def _repo_owner() -> str:
         return str(st.st_uid)
 
 
+def _as_owner() -> list[str]:
+    """Return the sudo prefix that runs a command as the repo owner.
+
+    Empty when the current process already is the repo owner.
+    """
+    owner = _repo_owner()
+    current_user = os.environ.get("USER", "")
+    if not current_user:
+        try:
+            import pwd
+
+            current_user = pwd.getpwuid(os.getuid()).pw_name
+        except (ImportError, KeyError):
+            current_user = str(os.getuid())
+    return [] if current_user == owner else ["sudo", "-n", "-u", owner]
+
+
 def _git(args: list[str], *, write: bool = False) -> str:
     """Run a git command in the project directory and return stripped stdout.
 
@@ -142,24 +159,9 @@ def _git(args: list[str], *, write: bool = False) -> str:
     being created with the wrong ownership.
     """
     repo = _repo_dir()
-    git_base = ["git", "-c", f"safe.directory={repo}"]
-
-    if write:
-        owner = _repo_owner()
-        current_user = os.environ.get("USER", "")
-        if not current_user:
-            try:
-                import pwd
-
-                current_user = pwd.getpwuid(os.getuid()).pw_name
-            except (ImportError, KeyError):
-                current_user = str(os.getuid())
-        if current_user != owner:
-            cmd = ["sudo", "-n", "-u", owner, *git_base, *args]
-        else:
-            cmd = [*git_base, *args]
-    else:
-        cmd = [*git_base, "--no-optional-locks", *args]
+    prefix = _as_owner() if write else []
+    options = [] if write else ["--no-optional-locks"]
+    cmd = [*prefix, "git", "-c", f"safe.directory={repo}", *options, *args]
 
     return subprocess.check_output(
         cmd,
@@ -504,6 +506,32 @@ async def get_pending_changes(from_tier: str, to_tier: str) -> list[dict[str, st
     return await asyncio.to_thread(_pending)
 
 
+def _sync_dependencies(repo: str) -> str | None:
+    """Install the locked dependencies as the repo owner; return any error.
+
+    The service user can't write to ``.venv``, so this needs the sudoers rule
+    from ``scripts/setup-deploy-sync.sh``, which matches these exact arguments.
+    """
+    cmd = [*_as_owner(), _uv_bin(), "sync", "--frozen", "--project", repo]
+    logger.info("Syncing dependencies: {}", " ".join(cmd))
+    try:
+        subprocess.check_output(cmd, cwd=repo, stderr=subprocess.STDOUT, text=True)
+    except subprocess.CalledProcessError as exc:
+        return str(exc.output).strip() or str(exc)
+    except OSError as exc:
+        return str(exc)
+    return None
+
+
+def _restore_version(version: dict[str, str]) -> None:
+    """Put the checkout back on the branch and commit in *version*."""
+    if version["branch"] in ("", "HEAD"):
+        _git(["checkout", "--detach", version["sha"]], write=True)
+        return
+    _git(["checkout", version["branch"]], write=True)
+    _git(["reset", "--keep", version["sha"]], write=True)
+
+
 async def execute_deploy(config: DeployConfig) -> dict[str, Any]:
     """Execute a deployment: git pull, uv sync, restart service.
 
@@ -519,19 +547,19 @@ async def execute_deploy(config: DeployConfig) -> dict[str, Any]:
         await asyncio.to_thread(_git, ["checkout", config.branch], write=True)
         await asyncio.to_thread(_git, ["pull", "origin", config.branch], write=True)
 
-        # uv sync (best-effort — may fail on first run if deps changed)
-        uv = _uv_bin()
-        logger.info("Using uv binary: {}", uv)
-        try:
-            await asyncio.to_thread(
-                subprocess.check_output,
-                [uv, "sync", "--no-interaction", "--project", repo],
-                cwd=repo,
-                stderr=subprocess.STDOUT,
-                text=True,
+        sync_error = await asyncio.to_thread(_sync_dependencies, repo)
+        if sync_error is not None:
+            changed = await asyncio.to_thread(
+                _git,
+                ["diff", "--name-only", from_version["sha"], "HEAD", "--"]
+                + ["pyproject.toml", "uv.lock"],
             )
-        except subprocess.CalledProcessError as exc:
-            logger.warning("uv sync returned non-zero (continuing): {}", exc.output)
+            if changed:
+                # New code without its dependencies would crash-loop, so stay
+                # on the version that works. Evergreen mode retries next poll.
+                await asyncio.to_thread(_restore_version, from_version)
+                raise RuntimeError(f"dependency install failed, kept old version: {sync_error}")
+            logger.warning("uv sync failed, dependencies unchanged (continuing): {}", sync_error)
 
         to_version = get_running_version()
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -468,3 +470,120 @@ async def test_pending_api_invalid_tier(storage: Storage) -> None:
     ) as client:
         resp = await client.get("/api/deployment/pending?from_tier=invalid&to_tier=main")
     assert resp.status_code == 400
+
+
+# ---------------------------------------------------------------------------
+# execute_deploy — dependency sync (#882)
+# ---------------------------------------------------------------------------
+
+
+class _FakeDeploy:
+    """Records commands and plays back git/uv/systemctl for execute_deploy."""
+
+    def __init__(self, *, sync_ok: bool, deps_changed: bool, branch: str = "main") -> None:
+        self.sync_ok = sync_ok
+        self.deps_changed = deps_changed
+        self.branch = branch
+        self.head = "old"
+        self.git: list[list[str]] = []
+        self.commands: list[list[str]] = []
+
+    def run_git(self, args: list[str], *, write: bool = False) -> str:
+        self.git.append(args)
+        if args[0] == "pull":
+            self.head = "new"
+        elif args[0] in ("reset", "checkout") and args[-1] == "old":
+            self.head = "old"
+        elif args[0] == "diff":
+            return "uv.lock" if self.deps_changed else ""
+        return ""
+
+    def version(self) -> dict[str, str]:
+        return {"sha": self.head, "short_sha": self.head, "branch": self.branch}
+
+    def check_output(self, cmd: list[str], **_kw: object) -> str:
+        self.commands.append(cmd)
+        if "sync" in cmd and not self.sync_ok:
+            raise subprocess.CalledProcessError(2, cmd, output="permission denied")
+        return ""
+
+    @property
+    def restarted(self) -> bool:
+        return any("systemctl" in cmd for cmd in self.commands)
+
+
+async def _run_deploy(
+    monkeypatch: pytest.MonkeyPatch, fake: _FakeDeploy, *, owner: str = "pi", user: str = "helmlog"
+) -> dict[str, object]:
+    import helmlog.deploy as deploy_mod
+
+    monkeypatch.setenv("USER", user)
+    monkeypatch.setattr(deploy_mod, "_repo_owner", lambda: owner)
+    monkeypatch.setattr(deploy_mod, "_repo_dir", lambda: "/srv/helmlog")
+    monkeypatch.setattr(deploy_mod, "_uv_bin", lambda: "/opt/uv")
+    monkeypatch.setattr(deploy_mod, "_git", fake.run_git)
+    monkeypatch.setattr(deploy_mod, "get_running_version", fake.version)
+    monkeypatch.setattr(deploy_mod.subprocess, "check_output", fake.check_output)
+    return await deploy_mod.execute_deploy(DeployConfig())
+
+
+@pytest.mark.asyncio
+async def test_deploy_syncs_as_repo_owner(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The service user can't write .venv, so uv runs as the owner like git does."""
+    fake = _FakeDeploy(sync_ok=True, deps_changed=True)
+    result = await _run_deploy(monkeypatch, fake)
+    assert result["status"] == "success"
+    assert fake.commands[0] == [
+        *("sudo", "-n", "-u", "pi"),
+        *("/opt/uv", "sync", "--frozen", "--project", "/srv/helmlog"),
+    ]
+    assert fake.restarted
+
+
+@pytest.mark.asyncio
+async def test_deploy_syncs_without_sudo_when_owner(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _FakeDeploy(sync_ok=True, deps_changed=False)
+    await _run_deploy(monkeypatch, fake, owner="pi", user="pi")
+    assert fake.commands[0] == ["/opt/uv", "sync", "--frozen", "--project", "/srv/helmlog"]
+
+
+@pytest.mark.asyncio
+async def test_failed_sync_with_new_deps_rolls_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    """New code without its dependencies would crash-loop: stay on the old commit."""
+    fake = _FakeDeploy(sync_ok=False, deps_changed=True)
+    result = await _run_deploy(monkeypatch, fake)
+    assert result["status"] == "failed"
+    assert "permission denied" in str(result["error"])
+    assert ["reset", "--keep", "old"] in fake.git
+    assert fake.head == "old"
+    assert not fake.restarted
+
+
+@pytest.mark.asyncio
+async def test_failed_sync_rolls_back_to_previous_branch(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _FakeDeploy(sync_ok=False, deps_changed=True, branch="stage")
+    await _run_deploy(monkeypatch, fake)
+    assert fake.git[-2:] == [["checkout", "stage"], ["reset", "--keep", "old"]]
+
+
+@pytest.mark.asyncio
+async def test_failed_sync_without_dep_changes_still_deploys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _FakeDeploy(sync_ok=False, deps_changed=False)
+    result = await _run_deploy(monkeypatch, fake)
+    assert result["status"] == "success"
+    assert result["to_sha"] == "new"
+    assert fake.restarted
+
+
+def test_uv_accepts_the_sync_options() -> None:
+    """Guard against another flag uv doesn't have; mocks alone can't catch that."""
+    uv = shutil.which("uv")
+    if uv is None:
+        pytest.skip("uv not on PATH")
+    help_text = subprocess.run(
+        [uv, "sync", "--help"], capture_output=True, text=True, check=True
+    ).stdout
+    assert "--frozen" in help_text
+    assert "--project" in help_text
